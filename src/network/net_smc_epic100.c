@@ -48,7 +48,7 @@
 #define REG_MIICTRL      0x30
 #define REG_MIIDATA      0x34
 #define REG_MIICFG       0x38
-#define REG_TIMER0       0x3C
+#define REG_IPG          0x3C
 #define REG_LAN0         0x40
 #define REG_LAN1         0x44
 #define REG_LAN2         0x48
@@ -59,7 +59,7 @@
 #define REG_RXCON        0x60
 #define REG_TXCON        0x70
 #define REG_TXSTAT       0x74
-#define REG_TIMER1       0x7C
+#define REG_TXTEST       0x7C
 #define REG_PRCDAR       0x84
 #define REG_RXSTAT       0xA4
 #define REG_EARLYRX      0xB0
@@ -93,6 +93,8 @@
 #define INT_SUMMARY      0x010000
 #define INT_RX_IDLE      0x020000
 #define INT_TX_IDLE      0x040000
+#define INT_RX_NONE      0x200000 /* no frame waits in the chip */
+#define INT_SOURCES      0x00FFFF /* the others only tell the state */
 
 /* GENCTL bits */
 #define GENCTL_SOFT_RESET       0x0001
@@ -108,6 +110,7 @@
 #define GENCTL_MEM_WRITE_INV    0x0400
 #define GENCTL_RX_FIFO_THRESH   0x3000
 #define GENCTL_TX_FIFO_THRESH   0xC000
+#define GENCTL_RESET            0x0100 /* receive FIFO threshold of 64 bytes */
 
 /* RXCON bits */
 #define RXCON_SAVE_ERRORED     0x01
@@ -126,6 +129,13 @@
 #define TXCON_LOOP_EXTERNAL    0x04
 #define TXCON_FULL_DUPLEX      0x06
 #define TXCON_RESET            0x78 /* slot time of 512 bit times */
+
+/* MIICFG and IPG after a reset */
+#define MIICFG_RESET           0x0010 /* serial management interface on */
+#define IPG_RESET              0x3C60 /* 60 and 96 bit times */
+
+/* EARLYRX after a reset */
+#define EARLYRX_RESET          0x03FC
 
 /* EECTL bits */
 #define EE_ENABLE       0x01
@@ -185,6 +195,13 @@
 /* The chip's receive memory */
 #define EPIC_RX_MEMORY    4608
 
+/* The error counters stop at one, and have an interrupt at the other. */
+#define EPIC_COUNT_MAX    255
+#define EPIC_COUNT_FULL   192
+
+/* The bit of the PCI command register that lets the card use the bus */
+#define EPIC_PCI_MASTER   0x04
+
 /* MII PHY registers */
 #define MII_BMCR     0x00
 #define MII_BMSR     0x01
@@ -216,7 +233,6 @@ typedef struct epic100_t {
     mem_mapping_t mmio_mapping;
 
     /* Registers */
-    uint32_t command;
     uint32_t intstat;
     uint32_t intmask;
     uint32_t genctl;
@@ -238,16 +254,17 @@ typedef struct epic100_t {
     uint32_t ptcdar;
     uint32_t txthresh;
     uint32_t earlyrx;
-    uint32_t timer0;
-    uint32_t timer1;
+    uint32_t ipg;
+    uint32_t txtest;
 
     /* MAC address and multicast */
     uint16_t lan[3];
     uint32_t mc[4];
 
     /* State */
-    int rx_active;
-    int rx_queued;
+    int  rx_active;
+    int  rx_queued;
+    bool tx_queued; /* only stays set without the bus */
     bool in_dma; /* the card is on the bus itself */
 
     /* The first descriptor of a frame that waits for its other ones */
@@ -355,24 +372,33 @@ static void
 epic100_update_irq(epic100_t *dev)
 {
     /* INTMASK: bit=1 means interrupt ENABLED (not masked) */
-    /* INT_SUMMARY is set when any other enabled interrupt source is pending */
-    uint32_t sources = dev->intstat & dev->intmask & ~INT_SUMMARY;
-    if (sources)
-        dev->intstat |= INT_SUMMARY;
-    else
-        dev->intstat &= ~INT_SUMMARY;
+    bool active = dev->intstat & dev->intmask & INT_SOURCES;
 
-    uint32_t active = dev->intstat & dev->intmask;
-
-    if (active && (dev->genctl & GENCTL_INT_ENABLE)) {
-        if (!dev->irq_state) {
+    if ((active && (dev->genctl & GENCTL_INT_ENABLE)) || (dev->genctl & GENCTL_SOFT_INT)) {
+        if (!dev->irq_state)
             pci_set_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
-        }
     } else {
-        if (dev->irq_state) {
+        if (dev->irq_state)
             pci_clear_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
-        }
     }
+}
+
+static uint32_t
+epic100_intstat(const epic100_t *dev)
+{
+    uint32_t ret = dev->intstat;
+
+    /* Frames are sent at once, and only those looped back wait in the chip. */
+    if (!dev->tx_first && !dev->tx_queued)
+        ret |= INT_TX_IDLE;
+    if (!dev->held)
+        ret |= INT_RX_NONE;
+    if (dev->intstat & dev->intmask & INT_SOURCES)
+        ret |= INT_SUMMARY;
+    if (!dev->rx_active && !dev->rx_queued)
+        ret |= INT_RX_IDLE;
+
+    return ret;
 }
 
 /* --- MII PHY --- */
@@ -475,6 +501,13 @@ epic100_add_crc(uint8_t *buf, uint32_t len)
 
 /* --- DMA --- */
 
+/* Without this, the chip does not ask for the bus, and all DMA waits. */
+static bool
+epic100_bus_master(const epic100_t *dev)
+{
+    return !!(dev->pci_conf[0x04] & EPIC_PCI_MASTER);
+}
+
 /* The memory that a descriptor points to can be the card's own registers.
    A card does not answer itself on the bus, so these ignore it then, and a
    copy cannot start another or reset the card. */
@@ -558,6 +591,10 @@ epic100_tx_process(epic100_t *dev)
 {
     uint8_t buf[EPIC_WIRE_FRAME];
 
+    if (!dev->tx_queued || !epic100_bus_master(dev))
+        return;
+    dev->tx_queued = false;
+
     /* Start again with a frame that had not all of its descriptors. */
     if (dev->tx_first != 0)
         dev->ptcdar = dev->tx_first;
@@ -631,7 +668,7 @@ epic100_tx_process(epic100_t *dev)
             dev->intstat |= INT_TX_DONE;
     }
 
-    dev->intstat |= INT_TX_CHAIN | INT_TX_EMPTY | INT_TX_IDLE;
+    dev->intstat |= INT_TX_CHAIN | INT_TX_EMPTY;
 }
 
 /* --- RX callback --- */
@@ -745,7 +782,7 @@ epic100_rx_copy(epic100_t *dev, const uint8_t *buf, uint32_t status)
     uint32_t len    = status >> 16;
     uint32_t desc[4];
 
-    if (!dev->rx_queued)
+    if (!dev->rx_queued || !epic100_bus_master(dev))
         return 0;
 
     /* A frame goes to one list of fragments, or to the buffers of as many
@@ -791,6 +828,17 @@ epic100_rx_copy(epic100_t *dev, const uint8_t *buf, uint32_t status)
     return 1;
 }
 
+/* Count a frame in one of the error counters. */
+static void
+epic100_count(epic100_t *dev, uint32_t *counter)
+{
+    if (*counter >= EPIC_COUNT_MAX)
+        return;
+    (*counter)++;
+    if (*counter == EPIC_COUNT_FULL)
+        dev->intstat |= INT_CNT_FULL;
+}
+
 /* Receive a frame that was sent in a loopback mode. The host can have made its
    CRC, which can be wrong then. */
 static void
@@ -799,7 +847,7 @@ epic100_loopback(epic100_t *dev, const uint8_t *buf, uint32_t len)
     bool     runt = epic100_rx_runt(dev, len);
     uint32_t status;
 
-    if ((len < EPIC_MIN_RUNT) || !dev->rx_active || (dev->rxcon & RXCON_MONITOR) || !epic100_rx_filter(dev, buf))
+    if ((len < EPIC_MIN_RUNT) || !dev->rx_active || !epic100_rx_filter(dev, buf))
         return;
     if (runt && !(dev->rxcon & RXCON_SAVE_RUNT))
         return;
@@ -811,10 +859,17 @@ epic100_loopback(epic100_t *dev, const uint8_t *buf, uint32_t len)
         /* A runt does not have the bit for it (p. 54). */
         if (!runt) {
             status |= RXST_CRC_ERR;
-            dev->intstat |= INT_RX_ERROR;
+            epic100_count(dev, &dev->crccnt);
+            if (!(dev->rxcon & RXCON_MONITOR))
+                dev->intstat |= INT_RX_ERROR;
         }
         if (!(dev->rxcon & RXCON_SAVE_ERRORED))
             return;
+    }
+
+    if (dev->rxcon & RXCON_MONITOR) {
+        epic100_count(dev, &dev->mpcnt);
+        return;
     }
 
     if (epic100_rx_copy(dev, buf, status))
@@ -824,8 +879,10 @@ epic100_loopback(epic100_t *dev, const uint8_t *buf, uint32_t len)
         memcpy(&dev->held_buf[dev->held], buf, len);
         dev->held_status[dev->held_frames++] = status;
         dev->held += len;
-    } else
+    } else {
         dev->intstat |= INT_RX_OVERFLOW;
+        epic100_count(dev, &dev->mpcnt);
+    }
 }
 
 /* Copy those that wait, until there are no more descriptors. */
@@ -844,6 +901,18 @@ epic100_rx_held(epic100_t *dev)
     }
 }
 
+/* Read the first descriptor, and copy what waits. */
+static void
+epic100_rx_process(epic100_t *dev)
+{
+    uint32_t desc[4];
+
+    if (!dev->rx_queued || !epic100_bus_master(dev))
+        return;
+    epic100_rx_fetch(dev, dev->prcdar, desc);
+    epic100_rx_held(dev);
+}
+
 /* Returns 0 to be given the frame again later, and 1 when done with it. */
 static int
 epic100_receive(void *priv, uint8_t *buf, int size)
@@ -852,7 +921,7 @@ epic100_receive(void *priv, uint8_t *buf, int size)
     uint8_t    wire[EPIC_WIRE_FRAME];
     uint32_t   len;
 
-    if (!dev->rx_active || (dev->rxcon & RXCON_MONITOR) || !epic100_rx_filter(dev, buf))
+    if (!dev->rx_active || !epic100_rx_filter(dev, buf))
         return 1;
 
     if (epic100_rx_runt(dev, ((size < EPIC_MIN_FRAME) ? EPIC_MIN_FRAME : size) + EPIC_CRC_SIZE) &&
@@ -863,9 +932,15 @@ epic100_receive(void *priv, uint8_t *buf, int size)
     if (epic100_loops_back(dev))
         return 1;
 
+    if (dev->rxcon & RXCON_MONITOR) {
+        epic100_count(dev, &dev->mpcnt);
+        epic100_update_irq(dev);
+        return 1;
+    }
+
     /* The chip has some memory for frames that find no descriptor. Leave
        them in the network queue instead. */
-    if (!dev->rx_queued)
+    if (!dev->rx_queued || !epic100_bus_master(dev))
         return 0;
     memcpy(wire, buf, size);
     len = epic100_add_crc(wire, size);
@@ -884,10 +959,14 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
 
     switch (addr) {
         case REG_COMMAND:
-            ret = dev->command;
+            /* The queues that still have work. All others are over at once. */
+            if (dev->tx_queued)
+                ret |= CMD_TXQUEUED;
+            if (dev->rx_queued)
+                ret |= CMD_RXQUEUED;
             break;
         case REG_INTSTAT:
-            ret = dev->intstat;
+            ret = epic100_intstat(dev);
             break;
         case REG_INTMASK:
             ret = dev->intmask;
@@ -912,14 +991,19 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
         case REG_TEST1:
             ret = dev->test1;
             break;
+        /* A read of these clears them. The network here has no frames with
+           the errors that the first two count. */
         case REG_CRCCNT:
-            ret = dev->crccnt;
+            ret         = dev->crccnt;
+            dev->crccnt = 0;
             break;
         case REG_ALICNT:
-            ret = dev->alicnt;
+            ret         = dev->alicnt;
+            dev->alicnt = 0;
             break;
         case REG_MPCNT:
-            ret = dev->mpcnt;
+            ret        = dev->mpcnt;
+            dev->mpcnt = 0;
             break;
         case REG_MIICTRL:
             ret = dev->miictrl;
@@ -930,8 +1014,8 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
         case REG_MIICFG:
             ret = dev->miicfg;
             break;
-        case REG_TIMER0:
-            ret = dev->timer0;
+        case REG_IPG:
+            ret = dev->ipg;
             break;
         case REG_LAN0:
             ret = dev->lan[0];
@@ -963,8 +1047,8 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
         case REG_TXSTAT:
             ret = dev->txstat;
             break;
-        case REG_TIMER1:
-            ret = dev->timer1;
+        case REG_TXTEST:
+            ret = dev->txtest;
             break;
         case REG_PRCDAR:
             ret = dev->prcdar;
@@ -990,6 +1074,44 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
 
 /* --- Register write --- */
 
+/* What both resets do. This keeps the PCI registers, NVCTL and the station
+   address, and the multicast table, which is unknown after either. */
+static void
+epic100_reset_regs(epic100_t *dev)
+{
+    dev->intstat       = 0;
+    dev->intmask       = 0; /* a bit that is set enables an interrupt */
+    dev->genctl        = GENCTL_RESET;
+    dev->rxcon         = 0;
+    dev->txcon         = TXCON_RESET;
+    dev->rx_active     = 0;
+    dev->rx_queued     = 0;
+    dev->tx_queued     = false;
+    dev->tx_first      = 0;
+    dev->held          = 0;
+    dev->held_frames   = 0;
+    dev->prcdar        = 0;
+    dev->ptcdar        = 0;
+    dev->txthresh      = 0;
+    dev->test1         = 0;
+    dev->miictrl       = 0;
+    dev->miidata       = 0;
+    dev->miicfg        = MIICFG_RESET;
+    dev->ipg           = IPG_RESET;
+    dev->txtest        = 0;
+    dev->eectl         = 0;
+    dev->crccnt        = 0;
+    dev->alicnt        = 0;
+    dev->mpcnt         = 0;
+    dev->pci_burst_cnt = 0;
+    dev->earlyrx       = EARLYRX_RESET;
+    dev->txstat        = 0;
+    dev->rxstat        = 0;
+
+    epic100_eeprom_write(dev, 0);
+    epic100_update_irq(dev);
+}
+
 static void
 epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
 {
@@ -1000,35 +1122,36 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
         case REG_COMMAND:
             if (val & CMD_STOP_RDMA)
                 dev->rx_queued = 0;
-            if (val & CMD_START_RX) {
+            if (val & CMD_START_RX)
                 dev->rx_active = 1;
-                dev->intstat &= ~INT_RX_IDLE;
-            }
-            if (val & CMD_STOP_RX) {
+            if (val & CMD_STOP_RX)
                 dev->rx_active = 0;
-                dev->intstat |= INT_RX_IDLE;
-            }
             if (val & CMD_RXQUEUED) {
-                uint32_t desc[4];
-
                 dev->rx_queued = 1;
                 dev->intstat &= ~INT_RX_FULL;
-                epic100_rx_fetch(dev, dev->prcdar, desc);
-                epic100_rx_held(dev);
+                epic100_rx_process(dev);
             }
-            /* After the others, for a frame that is looped back. STOP_TDMA
-               and TXUGO have nothing to do: transmission takes no time, so
-               there is none to stop, and no underrun to go on after. */
-            if (val & CMD_TXQUEUED)
+            /* This only has something to stop without the bus, as transmission
+               takes no time otherwise. A frame that was begun has to have its
+               other descriptors first. For the same reason, there is no
+               underrun for TXUGO to go on after. */
+            if ((val & CMD_STOP_TDMA) && dev->tx_queued) {
+                dev->tx_queued = false;
+                if (!dev->tx_first)
+                    dev->intstat |= INT_TX_CHAIN;
+            }
+            /* After the others, for a frame that is looped back. */
+            if (val & CMD_TXQUEUED) {
+                dev->tx_queued = true;
+                dev->intstat &= ~INT_TX_EMPTY;
                 epic100_tx_process(dev);
-            /* Command bits are self-clearing triggers - don't store them */
-            dev->command = 0;
+            }
             epic100_update_irq(dev);
             break;
 
         case REG_INTSTAT:
             /* Write 1 to clear bits */
-            dev->intstat &= ~(val & 0x7FFFF);
+            dev->intstat &= ~(val & INT_SOURCES);
             epic100_update_irq(dev);
             break;
 
@@ -1039,26 +1162,11 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
 
         case REG_GENCTL:
             if (val & GENCTL_SOFT_RESET) {
-                /* Soft reset - clear most state but preserve MAC */
-                dev->command = 0;
-                dev->intstat = INT_RX_IDLE | INT_TX_IDLE;
-                dev->intmask = 0x00000000;  /* All interrupts disabled */
-                dev->genctl  = val & ~GENCTL_SOFT_RESET;
-                dev->txcon = TXCON_RESET;
-                dev->rx_active = 0;
-                dev->rx_queued = 0;
-                dev->tx_first = 0;
-                dev->held = 0;
-                dev->held_frames = 0;
-                if (dev->irq_state) {
-                    pci_clear_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
-                }
+                /* Whatever else is written is lost. */
+                epic100_reset_regs(dev);
                 return;
             }
             dev->genctl = val;
-            if (val & GENCTL_SOFT_INT) {
-                dev->genctl &= ~GENCTL_SOFT_INT;
-            }
             epic100_update_irq(dev);
             break;
 
@@ -1081,13 +1189,13 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             break;
 
         case REG_CRCCNT:
-            dev->crccnt = val;
+            dev->crccnt = val & 0xFF;
             break;
         case REG_ALICNT:
-            dev->alicnt = val;
+            dev->alicnt = val & 0xFF;
             break;
         case REG_MPCNT:
-            dev->mpcnt = val;
+            dev->mpcnt = val & 0xFF;
             break;
 
         case REG_MIICTRL:
@@ -1103,8 +1211,8 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             dev->miicfg = val;
             break;
 
-        case REG_TIMER0:
-            dev->timer0 = val;
+        case REG_IPG:
+            dev->ipg = val;
             break;
 
         case REG_LAN0:
@@ -1142,8 +1250,8 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             dev->txstat = val;
             break;
 
-        case REG_TIMER1:
-            dev->timer1 = val;
+        case REG_TXTEST:
+            dev->txtest = val;
             break;
 
         case REG_PRCDAR:
@@ -1170,6 +1278,16 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
         default:
             break;
     }
+}
+
+/* A write of part of a register keeps the rest of it. In these two, though,
+   the bits that are written as 1 act, and the rest must not. */
+static void
+epic100_reg_write_part(epic100_t *dev, uint32_t reg, uint32_t mask, uint32_t val)
+{
+    if ((reg != REG_COMMAND) && (reg != REG_INTSTAT))
+        val |= epic100_reg_read(dev, reg) & ~mask;
+    epic100_reg_write(dev, reg, val);
 }
 
 /* --- I/O port handlers --- */
@@ -1209,9 +1327,7 @@ epic100_io_writeb(uint16_t addr, uint8_t val, void *priv)
     uint32_t   off = addr - dev->io_base;
     uint32_t   reg = off & ~3;
     int        shift = (off & 3) * 8;
-    uint32_t   cur = epic100_reg_read(dev, reg);
-    uint32_t   mask = 0xFF << shift;
-    epic100_reg_write(dev, reg, (cur & ~mask) | ((uint32_t) val << shift));
+    epic100_reg_write_part(dev, reg, (uint32_t) 0xFF << shift, (uint32_t) val << shift);
 }
 
 static void
@@ -1221,9 +1337,7 @@ epic100_io_writew(uint16_t addr, uint16_t val, void *priv)
     uint32_t   off = addr - dev->io_base;
     uint32_t   reg = off & ~3;
     int        shift = (off & 3) * 8;
-    uint32_t   cur = epic100_reg_read(dev, reg);
-    uint32_t   mask = 0xFFFF << shift;
-    epic100_reg_write(dev, reg, (cur & ~mask) | ((uint32_t) val << shift));
+    epic100_reg_write_part(dev, reg, (uint32_t) 0xFFFF << shift, (uint32_t) val << shift);
 }
 
 static void
@@ -1275,9 +1389,7 @@ epic100_mmio_writeb(uint32_t addr, uint8_t val, void *priv)
     if (off >= EPIC_IO_SIZE) return;
     uint32_t reg = off & ~3;
     int shift = (off & 3) * 8;
-    uint32_t cur = epic100_reg_read(dev, reg);
-    uint32_t mask = 0xFF << shift;
-    epic100_reg_write(dev, reg, (cur & ~mask) | ((uint32_t) val << shift));
+    epic100_reg_write_part(dev, reg, (uint32_t) 0xFF << shift, (uint32_t) val << shift);
 }
 
 static void
@@ -1288,9 +1400,7 @@ epic100_mmio_writew(uint32_t addr, uint16_t val, void *priv)
     if (off >= EPIC_IO_SIZE) return;
     uint32_t reg = off & ~3;
     int shift = (off & 3) * 8;
-    uint32_t cur = epic100_reg_read(dev, reg);
-    uint32_t mask = 0xFFFF << shift;
-    epic100_reg_write(dev, reg, (cur & ~mask) | ((uint32_t) val << shift));
+    epic100_reg_write_part(dev, reg, (uint32_t) 0xFFFF << shift, (uint32_t) val << shift);
 }
 
 static void
@@ -1357,11 +1467,12 @@ epic100_pci_read(UNUSED(int func), int addr, UNUSED(int len), void *priv)
 static void
 epic100_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, void *priv)
 {
-    epic100_t *dev = (epic100_t *) priv;
+    epic100_t *dev    = (epic100_t *) priv;
+    bool       master = epic100_bus_master(dev);
 
     switch (addr) {
         case 0x04:
-            dev->pci_conf[0x04] = val & 0x07;
+            dev->pci_conf[0x04] = val & 0x47; /* and the parity error response */
             /* Remap I/O */
             io_removehandler(dev->io_base, EPIC_IO_SIZE,
                              epic100_io_readb, epic100_io_readw, epic100_io_readl,
@@ -1376,6 +1487,12 @@ epic100_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, void
             mem_mapping_disable(&dev->mmio_mapping);
             if ((dev->mmio_base != 0) && (val & PCI_COMMAND_MEM))
                 mem_mapping_set_addr(&dev->mmio_mapping, dev->mmio_base, EPIC_IO_SIZE);
+            /* Go on with what waited for the bus. */
+            if (!master && epic100_bus_master(dev)) {
+                epic100_rx_process(dev);
+                epic100_tx_process(dev);
+                epic100_update_irq(dev);
+            }
             break;
 
         case 0x05:
@@ -1434,31 +1551,16 @@ epic100_reset(void *priv)
 {
     epic100_t *dev = (epic100_t *) priv;
 
-    dev->command       = 0;
-    dev->intstat       = INT_RX_IDLE | INT_TX_IDLE;
-    dev->intmask       = 0x00000000; /* All interrupts disabled (bit=1 means enabled) */
-    dev->genctl        = 0;
-    dev->rxcon         = 0;
-    dev->txcon         = TXCON_RESET;
-    dev->rx_active     = 0;
-    dev->rx_queued     = 0;
-    dev->tx_first      = 0;
-    dev->held          = 0;
-    dev->prcdar        = 0;
-    dev->ptcdar        = 0;
-    dev->txthresh      = 0;
-    dev->nvctl         = 0;
-    dev->test1         = 0;
-    dev->miictrl       = 0;
-    dev->miidata       = 0;
-    dev->miicfg        = 0;
-    dev->crccnt        = 0;
-    dev->alicnt        = 0;
-    dev->mpcnt         = 0;
-    dev->pci_burst_cnt = 0;
-    dev->earlyrx       = 0;
-    dev->txstat        = 0;
-    dev->rxstat        = 0;
+    epic100_reset_regs(dev);
+    dev->nvctl = 0;
+
+    /* Only this reset reads the EEPROM. */
+    for (int i = 0; i < 3; i++)
+        dev->lan[i] = dev->ee_words[i];
+
+    /* The card is off until the host turns it on. */
+    epic100_pci_write(0, 0x04, 1, 0x00, dev);
+    epic100_pci_write(0, 0x05, 1, 0x00, dev);
 
     if (dev->nic)
         dev->nic->byte_period = NET_PERIOD_100M;
@@ -1520,11 +1622,6 @@ epic100_init(const device_t *info)
     /* Word 7: Subsystem Device ID (SMC9432TX) */
     dev->ee_words[7] = 0xA011;
 
-    /* Set LAN registers from EEPROM */
-    dev->lan[0] = dev->ee_words[0];
-    dev->lan[1] = dev->ee_words[1];
-    dev->lan[2] = dev->ee_words[2];
-
     /* Initialize MII PHY */
     epic100_mii_init(dev);
 
@@ -1538,19 +1635,9 @@ epic100_init(const device_t *info)
     /* BAR0: I/O, BAR1: MMIO */
     dev->pci_bar[0].addr_regs[0] = 0x01; /* I/O space */
     dev->pci_bar[1].addr_regs[0] = 0x00; /* Memory space */
-    dev->pci_conf[0x04] = 0x07; /* IO + MEM + Bus Master */
-
-    /* MAC for network_attach: extract bytes from LAN regs */
-    uint8_t mac_bytes[6];
-    mac_bytes[0] = dev->lan[0] & 0xFF;
-    mac_bytes[1] = (dev->lan[0] >> 8) & 0xFF;
-    mac_bytes[2] = dev->lan[1] & 0xFF;
-    mac_bytes[3] = (dev->lan[1] >> 8) & 0xFF;
-    mac_bytes[4] = dev->lan[2] & 0xFF;
-    mac_bytes[5] = (dev->lan[2] >> 8) & 0xFF;
 
     /* Register with network subsystem */
-    dev->nic = network_attach(dev, mac_bytes, epic100_receive, NULL);
+    dev->nic = network_attach(dev, mac_bytes_raw, epic100_receive, NULL);
 
     /* Register PCI device */
     pci_add_card(PCI_ADD_NORMAL, epic100_pci_read, epic100_pci_write, dev, &dev->pci_slot);
