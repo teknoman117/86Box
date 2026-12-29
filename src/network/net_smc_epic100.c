@@ -73,15 +73,16 @@
 #define CMD_RXQUEUED     0x08
 #define CMD_STOP_TDMA    0x20
 #define CMD_STOP_RDMA    0x40
-#define CMD_RESTART_TX   0x80
+#define CMD_TXUGO        0x80
 
 /* Interrupt status bits */
 #define INT_RX_DONE      0x0001
 #define INT_RX_HEADER    0x0002
-#define INT_RX_FULL      0x0004
+#define INT_RX_FULL      0x0004 /* receive queue empty */
 #define INT_RX_OVERFLOW  0x0008
 #define INT_RX_ERROR     0x0010
 #define INT_TX_DONE      0x0020
+#define INT_TX_CHAIN     0x0040 /* transmit chain complete */
 #define INT_TX_EMPTY     0x0080
 #define INT_TX_UNDERRUN  0x0100
 #define INT_CNT_FULL     0x0200
@@ -113,10 +114,18 @@
 #define RXCON_SAVE_RUNT        0x02
 #define RXCON_ACCEPT_BROADCAST 0x04
 #define RXCON_ACCEPT_MULTICAST 0x08
-#define RXCON_MULTICAST_HASH   0x10
+#define RXCON_INVERSE_ADDR     0x10
 #define RXCON_PROMISCUOUS      0x20
 #define RXCON_MONITOR          0x40
 #define RXCON_EARLY_RX         0x80
+
+/* TXCON bits */
+#define TXCON_SLOT_TIME        0xF8 /* in units of 32 bit times, less one */
+#define TXCON_MODE             0x06
+#define TXCON_LOOP_INTERNAL    0x02
+#define TXCON_LOOP_EXTERNAL    0x04
+#define TXCON_FULL_DUPLEX      0x06
+#define TXCON_RESET            0x78 /* slot time of 512 bit times */
 
 /* EECTL bits */
 #define EE_ENABLE       0x01
@@ -124,13 +133,57 @@
 #define EE_CLK          0x04
 #define EE_DATA_WRITE   0x08
 #define EE_DATA_READ    0x10
+#define EE_READY        0x20
+#define EE_SIZE_64      0x40 /* 16 or 64 words, so 6 address bits */
 
 /* MII operations */
 #define MII_READOP   1
 #define MII_WRITEOP  2
 
-/* Descriptor ownership */
-#define DESC_OWN     0x8000
+/* Descriptor status */
+#define DESC_OWN          0x8000 /* the card's */
+
+/* Descriptor control */
+#define DESC_FRAGLIST     0x00010000 /* the buffer is a list of fragments */
+#define DESC_LFFORM       0x00020000 /* with their lengths first */
+#define DESC_TX_IAF       0x00040000 /* interrupt after the frame */
+#define DESC_TX_NOCRC     0x00080000 /* the frame has its CRC */
+#define DESC_TX_LAST      0x00100000 /* last of the frame */
+
+/* Receive descriptor status */
+#define RXST_FRAGLIST_ERR 0x2000
+#define RXST_VALID        0x1000
+#define RXST_BROADCAST    0x0020
+#define RXST_MULTICAST    0x0010
+#define RXST_CRC_ERR      0x0004
+#define RXST_INTACT       0x0001
+
+/* Transmit descriptor status */
+#define TXST_NONDEFERRED  0x0002
+#define TXST_SENT         0x0001
+
+/* Descriptors and fragments to follow at most, in case they make a loop */
+#define EPIC_MAX_DESCS    0x10000 /* a frame can have as many bytes */
+#define EPIC_MAX_FRAGS    63
+#define EPIC_MAX_FRAMES   256
+
+/* The least there is on a wire, without the CRC */
+#define EPIC_MIN_FRAME    60
+
+/* The CRC, and the shortest frame that can have it and an address */
+#define EPIC_CRC_SIZE     4
+#define EPIC_CRC_GOOD     0x2144DF1C /* of a frame with its CRC (p. 29: C704DD7Bh) */
+#define EPIC_MIN_RUNT     10
+
+/* The longest frame that the network takes, and its CRC */
+#define EPIC_WIRE_FRAME   (NET_MAX_FRAME + EPIC_CRC_SIZE)
+
+/* How long the EEPROM is not ready after a write of EECTL, in microseconds:
+   1.28 to 2.56 on the chip */
+#define EPIC_EE_DELAY     2
+
+/* The chip's receive memory */
+#define EPIC_RX_MEMORY    4608
 
 /* MII PHY registers */
 #define MII_BMCR     0x00
@@ -194,7 +247,18 @@ typedef struct epic100_t {
 
     /* State */
     int rx_active;
-    int tx_active;
+    int rx_queued;
+    bool in_dma; /* the card is on the bus itself */
+
+    /* The first descriptor of a frame that waits for its other ones */
+    uint32_t tx_first;
+
+    /* Frames looped back that wait for descriptors, one after the other. The
+       length of each is before it, and takes the place of its CRC. */
+    uint32_t held; /* bytes used */
+    uint32_t held_frames;
+    uint32_t held_status[EPIC_RX_MEMORY / EPIC_MIN_RUNT];
+    uint8_t  held_buf[EPIC_RX_MEMORY];
 
     /* MII PHY */
     uint16_t mii_regs[32];
@@ -208,6 +272,7 @@ typedef struct epic100_t {
     uint32_t ee_cmd;      /* accumulated command bits */
     uint16_t ee_data;     /* shift register for data output */
     int      ee_bits;     /* bits received/remaining */
+    uint64_t ee_written;  /* when EECTL was */
 
     /* Network */
     netcard_t *nic;
@@ -215,6 +280,7 @@ typedef struct epic100_t {
 
 static void epic100_update_irq(epic100_t *dev);
 static void epic100_tx_process(epic100_t *dev);
+static void epic100_loopback(epic100_t *dev, const uint8_t *buf, uint32_t len);
 
 /* --- Simple 93C46 EEPROM (DO=0 when idle) --- */
 
@@ -351,244 +417,459 @@ epic100_mii_access(epic100_t *dev)
 
 /* --- Multicast hash --- */
 
+/* The top 6 bits of the CRC, most significant bit first. */
 static uint32_t
 epic100_mcast_hash(const uint8_t *addr)
 {
     uint32_t crc = 0xFFFFFFFF;
+
     for (int i = 0; i < 6; i++) {
-        uint8_t byte = addr[i];
         for (int bit = 0; bit < 8; bit++) {
-            uint32_t xor_val = (crc ^ byte) & 1;
-            crc >>= 1;
-            if (xor_val)
-                crc ^= 0xEDB88320;
-            byte >>= 1;
+            uint32_t carry = (crc >> 31) ^ ((addr[i] >> bit) & 1);
+
+            crc <<= 1;
+            if (carry)
+                crc ^= 0x04C11DB7;
         }
     }
-    return crc >> 26; /* Top 6 bits = hash index (0-63) */
+    return crc >> 26;
+}
+
+/* --- CRC --- */
+
+/* That of a whole frame, least significant bit first */
+static uint32_t
+epic100_crc(const uint8_t *buf, uint32_t len)
+{
+    /* for 4 bits at a time */
+    static const uint32_t table[16] = {
+        0x00000000, 0x1DB71064, 0x3B6E20C8, 0x26D930AC, 0x76DC4190, 0x6B6B51F4, 0x4DB26158, 0x5005713C,
+        0xEDB88320, 0xF00F9344, 0xD6D6A3E8, 0xCB61B38C, 0x9B64C2B0, 0x86D3D2D4, 0xA00AE278, 0xBDBDF21C
+    };
+    uint32_t crc = 0xFFFFFFFF;
+
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        crc = (crc >> 4) ^ table[crc & 0x0F];
+        crc = (crc >> 4) ^ table[crc & 0x0F];
+    }
+    return ~crc;
+}
+
+/* Pad a frame that is shorter than any on a wire, and add its CRC. Returns
+   the length with both. */
+static uint32_t
+epic100_add_crc(uint8_t *buf, uint32_t len)
+{
+    uint32_t crc;
+
+    if (len < EPIC_MIN_FRAME) {
+        memset(buf + len, 0, EPIC_MIN_FRAME - len);
+        len = EPIC_MIN_FRAME;
+    }
+    crc = epic100_crc(buf, len);
+    for (int i = 0; i < EPIC_CRC_SIZE; i++)
+        buf[len + i] = (crc >> (i * 8)) & 0xFF;
+    return len + EPIC_CRC_SIZE;
+}
+
+/* --- DMA --- */
+
+/* The memory that a descriptor points to can be the card's own registers.
+   A card does not answer itself on the bus, so these ignore it then, and a
+   copy cannot start another or reset the card. */
+static void
+epic100_dma_read(epic100_t *dev, uint32_t addr, void *buf, uint32_t len)
+{
+    dev->in_dma = true;
+    dma_bm_read(addr, (uint8_t *) buf, len, 4);
+    dev->in_dma = false;
+}
+
+static void
+epic100_dma_write(epic100_t *dev, uint32_t addr, const void *buf, uint32_t len)
+{
+    dev->in_dma = true;
+    dma_bm_write(addr, (const uint8_t *) buf, len, 4);
+    dev->in_dma = false;
 }
 
 /* --- TX processing --- */
 
+/* Read a part of a frame. What no network here can take is left out. */
+static void
+epic100_tx_read(epic100_t *dev, uint32_t addr, uint8_t *buf, uint32_t offset, uint32_t len)
+{
+    if (offset >= EPIC_WIRE_FRAME)
+        return;
+    if (len > (EPIC_WIRE_FRAME - offset))
+        len = EPIC_WIRE_FRAME - offset;
+    if (len)
+        epic100_dma_read(dev, addr, buf + offset, len);
+}
+
+/* Read a frame from a list of fragments, and return how much there was. */
+static uint32_t
+epic100_tx_fraglist(epic100_t *dev, uint32_t list, uint32_t control, uint8_t *buf, uint32_t len)
+{
+    uint32_t offset = 0;
+    uint32_t frags;
+
+    epic100_dma_read(dev, list, &frags, 4);
+    if (frags > EPIC_MAX_FRAGS)
+        frags = EPIC_MAX_FRAGS;
+
+    for (uint32_t i = 0; (i < frags) && (offset < len); i++) {
+        uint32_t frag[2];
+        uint32_t chunk;
+
+        epic100_dma_read(dev, list + 4 + (i * 8), frag, 8);
+        chunk = (control & DESC_LFFORM) ? frag[0] : frag[1];
+        if (chunk > (len - offset))
+            chunk = len - offset;
+        epic100_tx_read(dev, (control & DESC_LFFORM) ? frag[1] : frag[0], buf, offset, chunk);
+        offset += chunk;
+    }
+
+    return offset;
+}
+
+/* Read a transmit descriptor, and tell if it is the card's. */
+static bool
+epic100_tx_fetch(epic100_t *dev, uint32_t addr, uint32_t *desc)
+{
+    if (addr == 0)
+        return false;
+
+    epic100_dma_read(dev, addr, desc, 16);
+    return !!(desc[0] & DESC_OWN);
+}
+
+static bool
+epic100_loops_back(const epic100_t *dev)
+{
+    uint32_t mode = dev->txcon & TXCON_MODE;
+
+    return (mode == TXCON_LOOP_INTERNAL) || (mode == TXCON_LOOP_EXTERNAL);
+}
+
 static void
 epic100_tx_process(epic100_t *dev)
 {
-    uint32_t desc_addr = dev->ptcdar;
-    uint8_t  tx_buf[16384];
-    int      count = 0;
+    uint8_t buf[EPIC_WIRE_FRAME];
 
-    if (!dev->tx_active || desc_addr == 0)
-        return;
+    /* Start again with a frame that had not all of its descriptors. */
+    if (dev->tx_first != 0)
+        dev->ptcdar = dev->tx_first;
 
-    while (count++ < 64) {
+    /* Send all frames there are. Each is in one list of fragments, or in
+       the buffers of one or more descriptors. */
+    for (int i = 0; i < EPIC_MAX_FRAMES; i++) {
+        uint32_t first  = dev->ptcdar;
+        uint32_t copied = 0;
+        uint32_t len;
         uint32_t desc[4];
+        uint32_t status;
+        int      descs = 0;
 
-        /* Read descriptor from host memory */
-        dma_bm_read(desc_addr, (uint8_t *) desc, 16, 4);
-
-        uint32_t txstatus  = desc[0];
-        uint32_t bufaddr   = desc[1];
-        uint32_t buflength = desc[2];
-        uint32_t next      = desc[3];
-        uint32_t buflen_lo = buflength & 0xFFFF;
-
-        /* Check ownership: bit 15 of txstatus */
-        if (!(txstatus & 0x8000))
+        dev->tx_first = 0;
+        if (!epic100_tx_fetch(dev, first, desc))
             break;
+        status = desc[0] & 0xFFFF0000;
+        len    = status >> 16;
 
-        /* Total packet length is in txstatus bits [31:16] */
-        uint32_t len = (txstatus >> 16) & 0xFFFF;
-        if (len > sizeof(tx_buf))
-            len = sizeof(tx_buf);
+        while (1) {
+            descs++;
+            dev->ptcdar = desc[3];
 
-        if (len > 0 && bufaddr != 0) {
-            if (buflen_lo > 0) {
-                /* Direct buffer mode (Linux-style): buflength[15:0] has the
-                   buffer length, bufaddr points directly to packet data */
-                uint32_t dlen = buflen_lo;
-                if (dlen > len)
-                    dlen = len;
-                dma_bm_read(bufaddr, tx_buf, dlen, 4);
-                len = dlen;
+            if (desc[2] & DESC_FRAGLIST) {
+                copied = epic100_tx_fraglist(dev, desc[1], desc[2], buf, len);
+                break;
             } else {
-                /* Fragment list mode (Windows-style): buflength[15:0] == 0,
-                   bufaddr points to a fragment list:
-                   header(4): uint32 fragment_count
-                   entries[count]: addr(4) + len(4) each */
-                uint32_t frag_hdr;
-                dma_bm_read(bufaddr, (uint8_t *) &frag_hdr, 4, 4);
-                uint32_t nfrags = frag_hdr;
+                uint32_t chunk = desc[2] & 0xFFFF;
 
-                if (nfrags > 0 && nfrags <= 63) {
-                    uint32_t offset = 0;
-                    for (uint32_t f = 0; f < nfrags && offset < len; f++) {
-                        uint32_t fentry[2];
-                        dma_bm_read(bufaddr + 4 + f * 8, (uint8_t *) fentry, 8, 4);
-                        uint32_t faddr = fentry[0];
-                        uint32_t flen  = fentry[1];
-
-                        if (flen > 0 && faddr != 0) {
-                            if (offset + flen > len)
-                                flen = len - offset;
-                            if (offset + flen > sizeof(tx_buf))
-                                flen = sizeof(tx_buf) - offset;
-                            dma_bm_read(faddr, tx_buf + offset, flen, 4);
-                            offset += flen;
-                        }
-                    }
-                    len = offset;
-                } else {
-                    /* Fallback: treat bufaddr as direct data pointer */
-                    dma_bm_read(bufaddr, tx_buf, len, 4);
-                }
+                if (chunk > (len - copied))
+                    chunk = len - copied;
+                epic100_tx_read(dev, desc[1], buf, copied, chunk);
+                copied += chunk;
             }
+            if ((copied >= len) || (desc[2] & DESC_TX_LAST))
+                break;
 
-            if (len > 0) {
-                network_tx(dev->nic, tx_buf, len);
+            /* The next one can still be the host's. Wait for TXQUEUED then,
+               and also in an endless chain without data. */
+            if ((descs >= EPIC_MAX_DESCS) || !epic100_tx_fetch(dev, dev->ptcdar, desc)) {
+                dev->tx_first = first;
+                dev->intstat |= INT_TX_EMPTY;
+                return;
             }
         }
 
-        /* Clear DescOwn, set good status */
-        desc[0] = txstatus & ~0x8000;
-        dma_bm_write(desc_addr, (uint8_t *) desc, 4, 4);
+        /* The chip sends the length asked for, whatever there was. */
+        if ((copied < len) && (copied < sizeof(buf)))
+            memset(buf + copied, 0, sizeof(buf) - copied);
 
-        /* Advance to next descriptor */
-        if (next == 0 || next == desc_addr) {
-            dev->ptcdar = next;
-            break;
+        /* The chip pads a short frame and adds the CRC, or takes both as the
+           host made them. */
+        if (!(desc[2] & DESC_TX_NOCRC))
+            len = ((len > 0) && (len <= NET_MAX_FRAME)) ? epic100_add_crc(buf, len) : 0;
+
+        /* It can send up to 64 KB, but the network takes no such frames. It
+           has no CRCs either. */
+        if ((len > EPIC_CRC_SIZE) && (len <= sizeof(buf))) {
+            if (epic100_loops_back(dev))
+                epic100_loopback(dev, buf, len);
+            else
+                network_tx(dev->nic, buf, len - EPIC_CRC_SIZE);
         }
-        desc_addr = next;
-        dev->ptcdar = next;
+
+        dev->txstat = TXST_SENT | TXST_NONDEFERRED;
+        status |= dev->txstat;
+        epic100_dma_write(dev, first, &status, 4);
+
+        if (desc[2] & DESC_TX_IAF)
+            dev->intstat |= INT_TX_DONE;
     }
 
-    /* Signal TX completion */
-    dev->intstat |= INT_TX_DONE | INT_TX_EMPTY | INT_TX_IDLE;
-    epic100_update_irq(dev);
+    dev->intstat |= INT_TX_CHAIN | INT_TX_EMPTY | INT_TX_IDLE;
 }
 
 /* --- RX callback --- */
 
+static bool
+epic100_rx_filter(const epic100_t *dev, const uint8_t *buf)
+{
+    static const uint8_t broadcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+
+    if (!(buf[0] & 0x01)) {
+        bool ours = true;
+
+        if (dev->rxcon & RXCON_PROMISCUOUS)
+            return true;
+
+        for (int i = 0; i < 6; i++)
+            ours &= buf[i] == ((dev->lan[i >> 1] >> ((i & 1) * 8)) & 0xFF);
+        return ours || (dev->rxcon & RXCON_INVERSE_ADDR);
+    }
+
+    if (!memcmp(buf, broadcast, 6) && (dev->rxcon & RXCON_ACCEPT_BROADCAST))
+        return true;
+
+    if (dev->rxcon & RXCON_ACCEPT_MULTICAST) {
+        /* 16 bits of the table in each register */
+        uint32_t hash = epic100_mcast_hash(buf);
+
+        return (dev->mc[hash >> 4] >> (hash & 0x0F)) & 1;
+    }
+
+    return false;
+}
+
+/* Read the current receive descriptor. If it is the host's, the queue is
+   empty, and stays so until the host sets RXQUEUED. */
+static bool
+epic100_rx_fetch(epic100_t *dev, uint32_t addr, uint32_t *desc)
+{
+    if (addr != 0) {
+        epic100_dma_read(dev, addr, desc, 16);
+        if (desc[0] & DESC_OWN)
+            return true;
+    }
+
+    dev->rx_queued = 0;
+    dev->intstat |= INT_RX_FULL;
+    return false;
+}
+
+/* Copy a frame to a list of fragments, and return how much of it fit. */
+static uint32_t
+epic100_rx_fraglist(epic100_t *dev, uint32_t list, uint32_t control, const uint8_t *buf, uint32_t len)
+{
+    uint32_t offset = 0;
+    uint32_t start  = control & 0xFFFF; /* where in the frame to start */
+    uint32_t frags;
+
+    if (start > len)
+        start = len;
+    buf += start;
+    len -= start;
+
+    epic100_dma_read(dev, list, &frags, 4);
+    if (frags > EPIC_MAX_FRAGS)
+        frags = EPIC_MAX_FRAGS;
+
+    for (uint32_t i = 0; (i < frags) && (offset < len); i++) {
+        uint32_t frag[2];
+        uint32_t chunk;
+
+        epic100_dma_read(dev, list + 4 + (i * 8), frag, 8);
+        chunk = (control & DESC_LFFORM) ? frag[0] : frag[1];
+        if (chunk > (len - offset))
+            chunk = len - offset;
+        if (chunk)
+            epic100_dma_write(dev, (control & DESC_LFFORM) ? frag[1] : frag[0], buf + offset, chunk);
+        offset += chunk;
+    }
+
+    return start + offset;
+}
+
+/* A frame that is shorter than the slot time is only received if RXCON has
+   the bit for it. */
+static bool
+epic100_rx_runt(const epic100_t *dev, uint32_t len)
+{
+    return len < ((((dev->txcon & TXCON_SLOT_TIME) >> 3) + 1) * 4);
+}
+
+/* The status of a frame, without that of its CRC */
+static uint32_t
+epic100_rx_status(const epic100_t *dev, const uint8_t *buf, uint32_t len)
+{
+    static const uint8_t broadcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    uint32_t             ret          = RXST_VALID | (len << 16);
+
+    if (buf[0] & 0x01)
+        ret |= ((dev->rxcon & RXCON_ACCEPT_BROADCAST) && !memcmp(buf, broadcast, 6)) ? RXST_BROADCAST : RXST_MULTICAST;
+    return ret;
+}
+
+/* Copy a frame to the host, with its CRC. The upper half of its status is the
+   length. Returns 0 if there are not enough descriptors. */
+static int
+epic100_rx_copy(epic100_t *dev, const uint8_t *buf, uint32_t status)
+{
+    uint32_t first  = dev->prcdar;
+    uint32_t next   = first;
+    uint32_t copied = 0;
+    uint32_t len    = status >> 16;
+    uint32_t desc[4];
+
+    if (!dev->rx_queued)
+        return 0;
+
+    /* A frame goes to one list of fragments, or to the buffers of as many
+       descriptors as it takes, with its status in the first. */
+    for (int i = 0; copied < len; i++) {
+        /* It waits if it does not fit in a whole ring, or in an endless chain
+           without buffers. */
+        if ((i >= EPIC_MAX_DESCS) || ((i > 0) && (next == first)))
+            next = 0;
+        if (!epic100_rx_fetch(dev, next, desc)) {
+            epic100_update_irq(dev);
+            return 0;
+        }
+        next = desc[3];
+
+        if (desc[2] & DESC_FRAGLIST) {
+            copied = epic100_rx_fraglist(dev, desc[1], desc[2], buf, len);
+            if (copied < len)
+                status |= RXST_FRAGLIST_ERR;
+            break;
+        } else {
+            uint32_t chunk = desc[2] & 0xFFFF;
+
+            if (chunk > (len - copied))
+                chunk = len - copied;
+            if (chunk)
+                epic100_dma_write(dev, desc[1], buf + copied, chunk);
+            copied += chunk;
+        }
+    }
+
+    dev->rxstat = status;
+    epic100_dma_write(dev, first, &dev->rxstat, 4);
+
+    dev->prcdar = next;
+    dev->intstat |= INT_RX_DONE;
+    if (status & RXST_FRAGLIST_ERR)
+        dev->rx_queued = 0;
+    else
+        epic100_rx_fetch(dev, next, desc);
+    epic100_update_irq(dev);
+
+    return 1;
+}
+
+/* Receive a frame that was sent in a loopback mode. The host can have made its
+   CRC, which can be wrong then. */
+static void
+epic100_loopback(epic100_t *dev, const uint8_t *buf, uint32_t len)
+{
+    bool     runt = epic100_rx_runt(dev, len);
+    uint32_t status;
+
+    if ((len < EPIC_MIN_RUNT) || !dev->rx_active || (dev->rxcon & RXCON_MONITOR) || !epic100_rx_filter(dev, buf))
+        return;
+    if (runt && !(dev->rxcon & RXCON_SAVE_RUNT))
+        return;
+
+    status = epic100_rx_status(dev, buf, len);
+    if (epic100_crc(buf, len) == EPIC_CRC_GOOD)
+        status |= RXST_INTACT;
+    else {
+        /* A runt does not have the bit for it (p. 54). */
+        if (!runt) {
+            status |= RXST_CRC_ERR;
+            dev->intstat |= INT_RX_ERROR;
+        }
+        if (!(dev->rxcon & RXCON_SAVE_ERRORED))
+            return;
+    }
+
+    if (epic100_rx_copy(dev, buf, status))
+        return;
+
+    if (len <= (sizeof(dev->held_buf) - dev->held)) {
+        memcpy(&dev->held_buf[dev->held], buf, len);
+        dev->held_status[dev->held_frames++] = status;
+        dev->held += len;
+    } else
+        dev->intstat |= INT_RX_OVERFLOW;
+}
+
+/* Copy those that wait, until there are no more descriptors. */
+static void
+epic100_rx_held(epic100_t *dev)
+{
+    while (dev->held_frames) {
+        uint32_t status = dev->held_status[0];
+
+        if (!epic100_rx_copy(dev, dev->held_buf, status))
+            break;
+        dev->held -= status >> 16;
+        dev->held_frames--;
+        memmove(dev->held_buf, &dev->held_buf[status >> 16], dev->held);
+        memmove(dev->held_status, &dev->held_status[1], dev->held_frames * sizeof(dev->held_status[0]));
+    }
+}
+
+/* Returns 0 to be given the frame again later, and 1 when done with it. */
 static int
 epic100_receive(void *priv, uint8_t *buf, int size)
 {
     epic100_t *dev = (epic100_t *) priv;
+    uint8_t    wire[EPIC_WIRE_FRAME];
+    uint32_t   len;
 
-    if (!dev->rx_active || dev->prcdar == 0)
+    if (!dev->rx_active || (dev->rxcon & RXCON_MONITOR) || !epic100_rx_filter(dev, buf))
+        return 1;
+
+    if (epic100_rx_runt(dev, ((size < EPIC_MIN_FRAME) ? EPIC_MIN_FRAME : size) + EPIC_CRC_SIZE) &&
+        !(dev->rxcon & RXCON_SAVE_RUNT))
+        return 1;
+
+    /* The receiver is not connected to the network then. */
+    if (epic100_loops_back(dev))
+        return 1;
+
+    /* The chip has some memory for frames that find no descriptor. Leave
+       them in the network queue instead. */
+    if (!dev->rx_queued)
         return 0;
-
-    /* MAC filtering */
-    if (buf[0] & 0x01) {
-        /* Multicast/broadcast */
-        if (buf[0] == 0xFF && buf[1] == 0xFF && buf[2] == 0xFF &&
-            buf[3] == 0xFF && buf[4] == 0xFF && buf[5] == 0xFF) {
-            /* Broadcast */
-            if (!(dev->rxcon & RXCON_ACCEPT_BROADCAST))
-                return 0;
-        } else {
-            /* Multicast */
-            if (dev->rxcon & RXCON_PROMISCUOUS) {
-                /* accept */
-            } else if (dev->rxcon & RXCON_MULTICAST_HASH) {
-                uint32_t hash = epic100_mcast_hash(buf);
-                uint32_t word = hash >> 5;
-                uint32_t bit  = hash & 0x1F;
-                if (!(dev->mc[word & 3] & (1 << bit)))
-                    return 0;
-            } else if (!(dev->rxcon & RXCON_ACCEPT_MULTICAST)) {
-                return 0;
-            }
-        }
-    } else {
-        /* Unicast - check if it's for us */
-        uint8_t mac[6];
-        mac[0] = dev->lan[0] & 0xFF;
-        mac[1] = (dev->lan[0] >> 8) & 0xFF;
-        mac[2] = dev->lan[1] & 0xFF;
-        mac[3] = (dev->lan[1] >> 8) & 0xFF;
-        mac[4] = dev->lan[2] & 0xFF;
-        mac[5] = (dev->lan[2] >> 8) & 0xFF;
-
-        if (!(dev->rxcon & RXCON_PROMISCUOUS) && memcmp(buf, mac, 6) != 0)
-            return 0;
-    }
-
-    /* Read RX descriptor - same field order as TX:
-       rxstatus(0), bufaddr(4), buflength(8), next(12)
-       DescOwn (0x8000) is in rxstatus, not buflength */
-    uint32_t desc[4];
-    dma_bm_read(dev->prcdar, (uint8_t *) desc, 16, 4);
-
-    uint32_t rxstatus  = desc[0];
-    uint32_t bufaddr   = desc[1];
-    uint32_t buflength = desc[2];
-    uint32_t next      = desc[3];
-
-    /* Check ownership: bit 15 of rxstatus means NIC owns it */
-    if (!(rxstatus & DESC_OWN))
-        return 0;
-
-    /* DMA packet data to host memory.
-       buflength bit 16 = FRAGLIST: bufaddr points to a fragment list
-       (same format as TX: numfrags(u32) + entries[](addr(u32) + len(u32))).
-       Otherwise bufaddr is a direct data buffer. */
-    uint32_t dma_size = (uint32_t) size;
-
-    if (buflength & 0x10000) {
-        /* Fragment list mode: scatter packet into fragment buffers */
-        uint32_t numfrags;
-        dma_bm_read(bufaddr, (uint8_t *) &numfrags, 4, 4);
-        if (numfrags > 63)
-            numfrags = 63;
-
-        uint32_t offset = 0;
-        for (uint32_t f = 0; f < numfrags && offset < dma_size; f++) {
-            uint32_t frag_entry[2];
-            dma_bm_read(bufaddr + 4 + f * 8, (uint8_t *) frag_entry, 8, 4);
-            uint32_t frag_addr = frag_entry[0];
-            uint32_t frag_len  = frag_entry[1];
-            uint32_t chunk = dma_size - offset;
-            if (chunk > frag_len)
-                chunk = frag_len;
-            if (frag_addr != 0 && chunk > 0)
-                dma_bm_write(frag_addr, buf + offset, chunk, 4);
-            offset += chunk;
-        }
-        dma_size = offset; /* actual bytes scattered */
-    } else {
-        /* Direct buffer mode */
-        uint32_t bufsize = buflength & 0xFFFF;
-        if (bufsize == 0)
-            bufsize = 1518;
-        if (dma_size > bufsize)
-            dma_size = bufsize;
-        if (bufaddr != 0 && dma_size > 0)
-            dma_bm_write(bufaddr, buf, dma_size, 4);
-    }
-
-    /* Write RX status: length in bits 30:16 INCLUDING 4-byte CRC.
-       Bit 0 (PKT_INTACT) = packet received OK.
-       Bit 4 = multicast, bit 5 = broadcast.
-       Error bits 1,2,13 (mask 0x2006) must be clear. */
-    uint32_t status = ((uint32_t) (dma_size + 4) << 16) | 0x0001; /* PKT_INTACT */
-    if (buf[0] == 0xFF && buf[1] == 0xFF && buf[2] == 0xFF &&
-        buf[3] == 0xFF && buf[4] == 0xFF && buf[5] == 0xFF)
-        status |= 0x0020; /* broadcast */
-    else if (buf[0] & 0x01)
-        status |= 0x0010; /* multicast */
-    /* Write back full descriptor (real hw only modifies desc[0] but write full for safety) */
-    desc[0] = status;
-    uint32_t desc_addr = dev->prcdar; /* save before advancing */
-    dma_bm_write(desc_addr, (uint8_t *) desc, 16, 4);
-
-    /* Advance to next descriptor */
-    if (next != 0)
-        dev->prcdar = next;
-
-    /* Signal RX completion */
-    dev->intstat |= INT_RX_DONE;
-    epic100_update_irq(dev);
-
-    return 1;
+    memcpy(wire, buf, size);
+    len = epic100_add_crc(wire, size);
+    return epic100_rx_copy(dev, wire, epic100_rx_status(dev, wire, len) | RXST_INTACT);
 }
 
 /* --- Register read --- */
@@ -597,6 +878,9 @@ static uint32_t
 epic100_reg_read(epic100_t *dev, uint32_t addr)
 {
     uint32_t ret = 0;
+
+    if (dev->in_dma)
+        return 0xFFFFFFFF;
 
     switch (addr) {
         case REG_COMMAND:
@@ -616,6 +900,9 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
             break;
         case REG_EECTL:
             ret = dev->eectl & (EE_ENABLE | EE_CS | EE_CLK | EE_DATA_WRITE);
+            ret |= EE_SIZE_64;
+            if ((tsc - dev->ee_written) >= ((EPIC_EE_DELAY * TIMER_USEC) >> 32))
+                ret |= EE_READY;
             if (dev->ee_do)
                 ret |= EE_DATA_READ;
             break;
@@ -706,9 +993,13 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
 static void
 epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
 {
+    if (dev->in_dma)
+        return;
 
     switch (addr) {
         case REG_COMMAND:
+            if (val & CMD_STOP_RDMA)
+                dev->rx_queued = 0;
             if (val & CMD_START_RX) {
                 dev->rx_active = 1;
                 dev->intstat &= ~INT_RX_IDLE;
@@ -717,29 +1008,22 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
                 dev->rx_active = 0;
                 dev->intstat |= INT_RX_IDLE;
             }
-            if (val & CMD_TXQUEUED) {
-                dev->tx_active = 1;
-                dev->intstat &= ~INT_TX_IDLE;
-                epic100_tx_process(dev);
-            }
             if (val & CMD_RXQUEUED) {
-                /* Acknowledge RX queue - hardware picks up new descriptors */
+                uint32_t desc[4];
+
+                dev->rx_queued = 1;
+                dev->intstat &= ~INT_RX_FULL;
+                epic100_rx_fetch(dev, dev->prcdar, desc);
+                epic100_rx_held(dev);
             }
-            if (val & CMD_STOP_TDMA) {
-                dev->tx_active = 0;
-                dev->intstat |= INT_TX_IDLE;
-            }
-            if (val & CMD_STOP_RDMA) {
-                dev->rx_active = 0;
-                dev->intstat |= INT_RX_IDLE;
-            }
-            if (val & CMD_RESTART_TX) {
-                dev->tx_active = 1;
-                dev->intstat &= ~INT_TX_IDLE;
+            /* After the others, for a frame that is looped back. STOP_TDMA
+               and TXUGO have nothing to do: transmission takes no time, so
+               there is none to stop, and no underrun to go on after. */
+            if (val & CMD_TXQUEUED)
                 epic100_tx_process(dev);
-            }
             /* Command bits are self-clearing triggers - don't store them */
             dev->command = 0;
+            epic100_update_irq(dev);
             break;
 
         case REG_INTSTAT:
@@ -760,8 +1044,12 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
                 dev->intstat = INT_RX_IDLE | INT_TX_IDLE;
                 dev->intmask = 0x00000000;  /* All interrupts disabled */
                 dev->genctl  = val & ~GENCTL_SOFT_RESET;
+                dev->txcon = TXCON_RESET;
                 dev->rx_active = 0;
-                dev->tx_active = 0;
+                dev->rx_queued = 0;
+                dev->tx_first = 0;
+                dev->held = 0;
+                dev->held_frames = 0;
                 if (dev->irq_state) {
                     pci_clear_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
                 }
@@ -779,7 +1067,8 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             break;
 
         case REG_EECTL:
-            dev->eectl = val;
+            dev->eectl      = val;
+            dev->ee_written = tsc;
             epic100_eeprom_write(dev, val);
             break;
 
@@ -870,7 +1159,8 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             break;
 
         case REG_PTCDAR:
-            dev->ptcdar = val;
+            dev->ptcdar   = val;
+            dev->tx_first = 0;
             break;
 
         case REG_TXTHRESH:
@@ -1149,9 +1439,11 @@ epic100_reset(void *priv)
     dev->intmask       = 0x00000000; /* All interrupts disabled (bit=1 means enabled) */
     dev->genctl        = 0;
     dev->rxcon         = 0;
-    dev->txcon         = 0;
+    dev->txcon         = TXCON_RESET;
     dev->rx_active     = 0;
-    dev->tx_active     = 0;
+    dev->rx_queued     = 0;
+    dev->tx_first      = 0;
+    dev->held          = 0;
     dev->prcdar        = 0;
     dev->ptcdar        = 0;
     dev->txthresh      = 0;
