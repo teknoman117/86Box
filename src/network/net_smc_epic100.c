@@ -5,6 +5,124 @@
  *          Emulation of the SMC EPIC/100 (83C170) Fast Ethernet PCI NIC.
  *          Found on the SMC EtherPower II 9432 card.
  *
+ *          The page numbers below are those of the data sheet of the
+ *          LAN83C171, SMSC, rev. 08/26/97.
+ *
+ *          Known gaps:
+ *            - Receive lookahead (pp. 20-22): the HEADER bit of descriptors,
+ *              NEXTFRAME, and the header copied interrupt and status. Such a
+ *              descriptor is taken as a plain one. A frame that does not fit
+ *              in its buffer waits for more descriptors, and all others wait
+ *              behind it. ONECOPY in GENCTL, which leaves NEXTFRAME to the
+ *              chip, is taken as on. None of the drivers tried uses this.
+ *            - Early receive and transmit, with their thresholds and
+ *              interrupts. SMC's driver for Windows for Workgroups 3.11 does
+ *              turn early receive on (RXCON bit 7). A frame is always
+ *              received as a whole here, as with that bit off.
+ *            - Power-down, which the chip is in after a hard reset (p. 36),
+ *              the ACPI registers, and Magic Packets. The chip always runs.
+ *            - Transmission takes no time, and so never has an underrun. At
+ *              most 256 frames are sent for each TXQUEUED. Frames of more
+ *              than 1518 bytes are dropped, and have the status of one sent,
+ *              as have those sent without a link.
+ *            - The bits of INTSTAT for a copy in progress, that for a valid
+ *              PRSTAT (23), and the reserved ones always read 0 (pp. 45-46), as
+ *              each copy is over at once.
+ *            - PRCDAR has the first descriptor that is in use. On the chip, it
+ *              is the next one that the DMA will read (pp. 19 and 56).
+ *            - PRFDAR, PTFDAR, PREEMPR and FPRSTR read 0. The unused bits of
+ *              most other registers read back as written.
+ *            - Monitor mode leaves no status in PRSTAT.
+ *            - Frames from the network wait in 86Box's queue rather than in
+ *              the chip, as up to 16 come at once. So they make no overflow,
+ *              are not missed for lack of memory, and do not clear RBE.
+ *              None has an error either. Only a frame that is looped back can
+ *              have a wrong CRC, if the host made it (NOCRC), and none counts
+ *              in ALICNT. Such a frame goes to the network as any other.
+ *            - The network always runs at 100 Mbit/s, even if the PHY is set
+ *              to 10. A negotiation is over at once, so the link does not go
+ *              down for it. The bits of the PHY's registers 17 and 31 do
+ *              nothing, but for the one that isolates it. The ThunderLAN mode
+ *              of its interrupt, which SMC's drivers set, is no different from
+ *              the usual one.
+ *              MIICFG cannot drive the management lines by hand.
+ *            - PCI bus errors, as of descriptors with a bad address, big
+ *              endian mode, the boot ROM, and the registers for tests.
+ *            - The CIS pointer in the PCI registers (28h) reads 0. It is
+ *              70000100h in the data sheet (p. 66), and 107h in a dump of a
+ *              card with revision 09h.
+ *            - The EEPROM cannot be written, and EECTL's bit that connects its
+ *              clock and data lines (p. 50) is ignored.
+ *
+ *          Assumptions:
+ *            - The 83C170 is the same as the LAN83C171 in all that is here.
+ *              No data sheet of it was at hand, but the drivers of NetBSD,
+ *              FreeBSD and Linux for it agree with that of the LAN83C171.
+ *            - Nothing is received from the network in the loopback modes.
+ *            - The order of the bits in the multicast table is from the
+ *              drivers of NetBSD and FreeBSD.
+ *            - A frame that is shorter than the slot time in TXCON is a runt
+ *              (p. 29). One with a wrong CRC has no error bit (p. 54), and here
+ *              it does not count in CRCCNT or have an interrupt either.
+ *            - A frame that does not fit in all buffers of a ring waits for
+ *              others. The chip may write over the first ones.
+ *            - Without the serial management interface in MIICFG, or while the
+ *              PHY is in reset, MMCTL finds no PHY.
+ *            - Padding, which can be anything on the chip (p. 15), is 0.
+ *            - The loopback modes, and that of the PHY, work without a link,
+ *              and the PHY's does not change its link bit.
+ *            - The chip only gets frames back from a PHY that loops them back
+ *              in full duplex mode, or if it asked for it by TXCON. A QS6612
+ *              does so all of the time at 10 Mbit/s in half duplex [2, p. 27],
+ *              and stations do not receive what they send there.
+ *            - Without the bus, the queues keep what they have, and there are
+ *              no interrupts for them. The data sheet only says that the chip
+ *              does not ask for the bus then (p. 65).
+ *            - The error counters can be written.
+ *            - START_RX reads 0 in COMMAND, as it is over at once. One dump,
+ *              and logs of Linux right after it was written, have it on.
+ *            - A hard reset keeps the PCI base addresses, which the data sheet
+ *              has as unknown then (p. 65), and the interrupt line.
+ *            - The card does not answer its own bus cycles, so its registers
+ *              ignore what it reads or writes there itself.
+ *            - The PHY's interrupt pin is at GPIO2, as SMC's drivers need it.
+ *              INTSTAT bit 15 stays on for as long as GPIO2 is low, even if
+ *              it is acknowledged, and pins that nothing drives are high.
+ *            - The PHY has an interrupt for what came before it was enabled,
+ *              if its register 29 was not read since.
+ *            - BMCR goes back to 100 Mbit/s once a link of 10 is lost. All
+ *              dumps without a link have that, but none is of this case.
+ *
+ *          The card is an SMC9432TX, after two real ones [1] that agree in
+ *          all of the EEPROM but the station address and the checksum. Their
+ *          PHY is a QS6612, whose tables below are those of its data sheet [2].
+ *          Where the cards differ from the data sheets, this follows them:
+ *            - The checksum in the EEPROM makes 00h with the station address
+ *              and the board ID, and register 4Ch has both in the order of
+ *              the EEPROM. In the data sheet, the sum is FFh, and the order
+ *              in 4Ch the other one (p. 53).
+ *            - MIICFG bit 3 is 0. The data sheet has it tell of a PHY (p. 52),
+ *              but FreeBSD takes it for the 10BASE-2 PHY of the SMC9432BTX.
+ *            - TXCON has 3C00h on top of what was written.
+ *            - Bit 15 of the subsystem ID is on. The data sheet has it as 0
+ *              (p. 66).
+ *            - There is no heartbeat (p. 55) in the status of frames sent.
+ *            - BMCR is 3000h after a reset, not 1000h (table 21), and shows the
+ *              speed that was negotiated, or 100 Mbit/s without a link, but
+ *              not the duplex mode.
+ *            - Bit 10 of the PHY's register 31 is on (table 20), and register
+ *              28 (table 9) is not there.
+ *          One has revision 06h, as in the data sheet and here, the other 08h.
+ *          TXSTAT is 2003h on both after a frame, and 2003h, 4003h or 0003h on
+ *          others. It is 0003h here, as the data sheet has bits 13 to 31 as
+ *          unused (p. 55).
+ *
+ *          [1] Dumps by users of epic-diag, November 1998. More of the same PHY
+ *              are from September 1998 to November 2001, and the PCI status
+ *              from November 1999: https://beowulf.org/pipermail/epic/
+ *          [2] Quality Semiconductor, QS6612 preliminary data sheet,
+ *              MDSN-00002-01, July 31, 1998.
+ *
  * Authors: Plamen Dossev
  *
  *          Copyright 2025 Plamen Dossev.
@@ -52,6 +170,7 @@
 #define REG_LAN0         0x40
 #define REG_LAN1         0x44
 #define REG_LAN2         0x48
+#define REG_IDCHK        0x4C
 #define REG_MC0          0x50
 #define REG_MC1          0x54
 #define REG_MC2          0x58
@@ -89,7 +208,7 @@
 #define INT_RX_EARLY     0x0400
 #define INT_RX_STARTED   0x0800
 #define INT_PCI_ERR      0x1000
-#define INT_PHY_EVENT    0x8000
+#define INT_PHY_EVENT    0x8000 /* GPIO2 is low */
 #define INT_SUMMARY      0x010000
 #define INT_RX_IDLE      0x020000
 #define INT_TX_IDLE      0x040000
@@ -105,12 +224,19 @@
 #define GENCTL_BIG_ENDIAN       0x0020
 #define GENCTL_RX_DMA_PRI       0x0040
 #define GENCTL_TX_DMA_PRI       0x0080
-#define GENCTL_MEM_READ_LINE    0x0100
-#define GENCTL_MEM_READ_MULT    0x0200
-#define GENCTL_MEM_WRITE_INV    0x0400
-#define GENCTL_RX_FIFO_THRESH   0x3000
-#define GENCTL_TX_FIFO_THRESH   0xC000
+#define GENCTL_RX_FIFO_THRESH   0x0300
+#define GENCTL_MEM_READ_MULT    0x0400
+#define GENCTL_MEM_READ_LINE    0x0800
+#define GENCTL_SOFT             0x3000 /* for the driver's use */
+#define GENCTL_RESET_PHY        0x4000
 #define GENCTL_RESET            0x0100 /* receive FIFO threshold of 64 bytes */
+
+/* NVCTL bits */
+#define NVCTL_EEPROM_ONLY       0x0003 /* memory map, and clock run supported */
+#define NVCTL_GPIO1_OUT         0x0004 /* the card drives the pin */
+#define NVCTL_GPIO2_OUT         0x0008
+#define NVCTL_GPIO1             0x0010 /* its level */
+#define NVCTL_GPIO2             0x0020
 
 /* RXCON bits */
 #define RXCON_SAVE_ERRORED     0x01
@@ -129,9 +255,13 @@
 #define TXCON_LOOP_EXTERNAL    0x04
 #define TXCON_FULL_DUPLEX      0x06
 #define TXCON_RESET            0x78 /* slot time of 512 bit times */
+#define TXCON_UNKNOWN          0x3C00 /* always on on real cards */
 
 /* MIICFG and IPG after a reset */
-#define MIICFG_RESET           0x0010 /* serial management interface on */
+#define MIICFG_SERIAL_MGMT     0x0010 /* serial management interface on */
+#define MIICFG_RESET           MIICFG_SERIAL_MGMT
+#define MIICFG_PHY_PRESENT     0x0008 /* read-only, and off on real cards */
+#define MIICFG_694_LINK        0x0004 /* read-only, and on there */
 #define IPG_RESET              0x3C60 /* 60 and 96 bit times */
 
 /* EARLYRX after a reset */
@@ -147,8 +277,9 @@
 #define EE_SIZE_64      0x40 /* 16 or 64 words, so 6 address bits */
 
 /* MII operations */
-#define MII_READOP   1
-#define MII_WRITEOP  2
+#define MII_READOP    1
+#define MII_WRITEOP   2
+#define MII_RESPONDER 8 /* a PHY answered the read */
 
 /* Descriptor status */
 #define DESC_OWN          0x8000 /* the card's */
@@ -157,7 +288,7 @@
 #define DESC_FRAGLIST     0x00010000 /* the buffer is a list of fragments */
 #define DESC_LFFORM       0x00020000 /* with their lengths first */
 #define DESC_TX_IAF       0x00040000 /* interrupt after the frame */
-#define DESC_TX_NOCRC     0x00080000 /* the frame has its CRC */
+#define DESC_TX_NOCRC     0x00080000 /* the frame has its own CRC */
 #define DESC_TX_LAST      0x00100000 /* last of the frame */
 
 /* Receive descriptor status */
@@ -211,7 +342,26 @@
 #define MII_ANLPAR   0x05
 #define MII_ANER     0x06
 
+/* The QS6612's own. All that are in neither list read as FFFFh. */
+#define QS_16        0x10 /* not in the data sheet */
+#define QS_MODE      0x11
+#define QS_FACTORY   0x1B /* factory test */
+#define QS_INTSRC    0x1D
+#define QS_INTMASK   0x1E
+#define QS_PHYCTL    0x1F
+
+/* MII BMCR bits */
+#define BMCR_FULLDUPLEX   0x0100
+#define BMCR_ANRESTART    0x0200
+#define BMCR_ISOLATE      0x0400
+#define BMCR_POWERDOWN    0x0800
+#define BMCR_ANENABLE     0x1000
+#define BMCR_SPEED100     0x2000
+#define BMCR_LOOPBACK     0x4000
+#define BMCR_RESET        0x8000
+
 /* MII BMSR bits */
+#define BMSR_EXTENDED     0x0001 /* has more than the first two registers */
 #define BMSR_LSTATUS      0x0004
 #define BMSR_ANEGCAPABLE  0x0008
 #define BMSR_ANEGCOMPLETE 0x0020
@@ -220,7 +370,41 @@
 #define BMSR_100HALF      0x2000
 #define BMSR_100FULL      0x4000
 
+/* MII ANAR and ANLPAR bits */
+#define ANAR_8023         0x0001
+#define ANAR_10HALF       0x0020
+#define ANAR_10FULL       0x0040
+#define ANAR_100HALF      0x0080
+#define ANAR_100FULL      0x0100
+#define ANAR_ACK          0x4000
+#define ANAR_ALL          (ANAR_10HALF | ANAR_10FULL | ANAR_100HALF | ANAR_100FULL)
+
+/* MII ANER bits */
+#define ANER_PARTNER      0x0001 /* the partner negotiates too */
+#define ANER_PAGE         0x0002 /* got its page, until this is read */
+
+/* QS6612 interrupt sources */
+#define QS_INT_PAGE       0x0002 /* ANER_PAGE */
+#define QS_INT_ACK        0x0008 /* the partner's ANAR_ACK */
+#define QS_INT_LINK_DOWN  0x0010 /* not BMSR_LSTATUS */
+#define QS_INT_ANEG       0x0040 /* BMSR_ANEGCOMPLETE */
+#define QS_INT_ALL        0x007F
+
+/* QS6612 PHY control bits */
+#define QS_PHYCTL_RESET   0x0DC0
+#define QS_PHYCTL_ISOLATE 0x0020
+#define QS_PHYCTL_MODE    0x001C
+#define QS_PHYCTL_ANEG    0x1000 /* BMSR_ANEGCOMPLETE */
+
+/* The modes there are, or 0 for none */
+#define QS_MODE_10HALF    0x0004
+#define QS_MODE_100HALF   0x0008
+#define QS_MODE_10FULL    0x0014
+#define QS_MODE_100FULL   0x0018
+#define QS_MODE_ISOLATED  0x001C
+
 #define EPIC_IO_SIZE  256
+#define EPIC_MEM_SIZE 4096 /* of which only the first 256 bytes are used */
 
 typedef struct epic100_t {
     /* PCI */
@@ -239,7 +423,6 @@ typedef struct epic100_t {
     uint32_t nvctl;
     uint32_t eectl;
     uint32_t pci_burst_cnt;
-    uint32_t test1;
     uint32_t crccnt;
     uint32_t alicnt;
     uint32_t mpcnt;
@@ -259,6 +442,7 @@ typedef struct epic100_t {
 
     /* MAC address and multicast */
     uint16_t lan[3];
+    uint16_t idchk;
     uint32_t mc[4];
 
     /* State */
@@ -279,6 +463,10 @@ typedef struct epic100_t {
 
     /* MII PHY */
     uint16_t mii_regs[32];
+    uint8_t  mii_sources; /* of interrupts, when last looked at */
+    uint8_t  mii_events;  /* those that came since QS_INTSRC was read */
+    bool     mii_link;
+    bool     net_link_up;
 
     /* EEPROM (simple 93C46: 64 x 16-bit words) */
     uint16_t ee_words[64];
@@ -294,6 +482,33 @@ typedef struct epic100_t {
     /* Network */
     netcard_t *nic;
 } epic100_t;
+
+/* What the EEPROM of the SMC9432TX has after the station address and the
+   checksum [1]. */
+static const uint16_t epic100_eeprom[64] = {
+    [0x04] = 0x001D, /* NVCTL */
+    [0x05] = 0x1C08, /* PCI maximum latency and minimum grant */
+    [0x06] = EPIC_VENDOR_ID,
+    [0x07] = 0xA011, /* subsystem ID */
+
+    /* The name, "SMC9432TX   " */
+    [0x2C] = 0x4D53,
+    [0x2D] = 0x3943,
+    [0x2E] = 0x3334,
+    [0x2F] = 0x5432,
+    [0x30] = 0x2058,
+    [0x31] = 0x2020,
+
+    /* SMC's drivers read this one and the next, but for what is unknown. */
+    [0x34] = 0x0280,
+
+    /* Unknown, and only copied */
+    [0x20] = 0x0010,
+    [0x22] = 0x1980,
+    [0x23] = 0x2100,
+    [0x26] = 0x0003,
+    [0x28] = 0x0701
+};
 
 static void epic100_update_irq(epic100_t *dev);
 static void epic100_tx_process(epic100_t *dev);
@@ -368,11 +583,26 @@ epic100_eeprom_write(epic100_t *dev, uint8_t val)
 
 /* --- Interrupt handling --- */
 
+/* GPIO2 has the PHY's interrupt, unless the card drives it itself. That is so
+   after a hard reset, and it drives it low. */
+static bool
+epic100_gpio2_low(const epic100_t *dev)
+{
+    if (dev->nvctl & NVCTL_GPIO2_OUT)
+        return !(dev->nvctl & NVCTL_GPIO2);
+    return !!(dev->mii_events & dev->mii_regs[QS_INTMASK] & QS_INT_ALL);
+}
+
 static void
 epic100_update_irq(epic100_t *dev)
 {
+    bool active;
+
+    if (epic100_gpio2_low(dev))
+        dev->intstat |= INT_PHY_EVENT;
+
     /* INTMASK: bit=1 means interrupt ENABLED (not masked) */
-    bool active = dev->intstat & dev->intmask & INT_SOURCES;
+    active = dev->intstat & dev->intmask & INT_SOURCES;
 
     if ((active && (dev->genctl & GENCTL_INT_ENABLE)) || (dev->genctl & GENCTL_SOFT_INT)) {
         if (!dev->irq_state)
@@ -403,19 +633,187 @@ epic100_intstat(const epic100_t *dev)
 
 /* --- MII PHY --- */
 
-static void
-epic100_mii_init(epic100_t *dev)
+/* The mode the PHY runs in, for its register 31. The network can do all. */
+static uint16_t
+epic100_mii_mode(const epic100_t *dev)
 {
-    memset(dev->mii_regs, 0, sizeof(dev->mii_regs));
-    dev->mii_regs[MII_BMCR]    = 0x1000; /* auto-negotiate enable */
-    dev->mii_regs[MII_BMSR]    = BMSR_LSTATUS | BMSR_ANEGCAPABLE |
-                                  BMSR_ANEGCOMPLETE | BMSR_10HALF |
-                                  BMSR_10FULL | BMSR_100HALF | BMSR_100FULL;
-    dev->mii_regs[MII_PHYSID1] = 0x0022; /* QS6612 PHY */
-    dev->mii_regs[MII_PHYSID2] = 0x5530;
-    dev->mii_regs[MII_ANAR]    = 0x01E1; /* advertise all speeds */
-    dev->mii_regs[MII_ANLPAR]  = 0x45E1; /* partner supports all */
-    dev->mii_regs[MII_ANER]    = 0x0001;
+    uint16_t bmcr = dev->mii_regs[MII_BMCR];
+    uint16_t anar = dev->mii_regs[MII_ANAR];
+
+    if (dev->genctl & GENCTL_RESET_PHY)
+        return 0;
+    if ((bmcr & BMCR_ISOLATE) || (dev->mii_regs[QS_PHYCTL] & QS_PHYCTL_ISOLATE))
+        return (bmcr & BMCR_ANENABLE) ? 0 : QS_MODE_ISOLATED;
+    if (!dev->net_link_up || (bmcr & BMCR_POWERDOWN))
+        return 0;
+
+    if (bmcr & BMCR_ANENABLE) {
+        if (anar & ANAR_100FULL)
+            return QS_MODE_100FULL;
+        if (anar & ANAR_100HALF)
+            return QS_MODE_100HALF;
+        if (anar & ANAR_10FULL)
+            return QS_MODE_10FULL;
+        return (anar & ANAR_10HALF) ? QS_MODE_10HALF : 0;
+    }
+    if (bmcr & BMCR_SPEED100)
+        return (bmcr & BMCR_FULLDUPLEX) ? QS_MODE_100FULL : QS_MODE_100HALF;
+    return (bmcr & BMCR_FULLDUPLEX) ? QS_MODE_10FULL : QS_MODE_10HALF;
+}
+
+/* The sources are copies of bits in other registers. Each makes an interrupt
+   when it comes on. The others there are for faults, and never do. */
+static uint16_t
+epic100_mii_sources(epic100_t *dev)
+{
+    uint16_t ret = 0;
+
+    if (dev->mii_regs[MII_BMSR] & BMSR_ANEGCOMPLETE)
+        ret |= QS_INT_ANEG;
+    if (!(dev->mii_regs[MII_BMSR] & BMSR_LSTATUS))
+        ret |= QS_INT_LINK_DOWN;
+    if (dev->mii_regs[MII_ANLPAR] & ANAR_ACK)
+        ret |= QS_INT_ACK;
+    if (dev->mii_regs[MII_ANER] & ANER_PAGE)
+        ret |= QS_INT_PAGE;
+
+    dev->mii_events |= ret & ~dev->mii_sources;
+    dev->mii_sources = ret;
+
+    return ret;
+}
+
+/* Follow the network's link and what is set. A link that was lost shows as
+   down until BMSR is read, even if it is up again by then. The partner tells
+   what it can do even if that leaves no mode in common. */
+static void
+epic100_mii_update(epic100_t *dev)
+{
+    uint16_t *regs = dev->mii_regs;
+    uint16_t  mode = epic100_mii_mode(dev);
+    bool      aneg = !!(regs[MII_BMCR] & BMCR_ANENABLE);
+    bool      off  = (regs[MII_BMCR] & (BMCR_POWERDOWN | BMCR_ISOLATE)) ||
+                     (regs[QS_PHYCTL] & QS_PHYCTL_ISOLATE);
+
+    dev->mii_link = mode && (mode != QS_MODE_ISOLATED);
+    regs[QS_PHYCTL] = (regs[QS_PHYCTL] & ~(QS_PHYCTL_MODE | QS_PHYCTL_ANEG)) | mode;
+
+    if (!dev->mii_link)
+        regs[MII_BMSR] &= ~BMSR_LSTATUS;
+    if (aneg && dev->net_link_up && !off) {
+        if (!(regs[MII_ANER] & ANER_PARTNER))
+            regs[MII_ANER] = ANER_PARTNER | ANER_PAGE;
+        regs[MII_ANLPAR] = ANAR_ACK | ANAR_ALL | ANAR_8023;
+    } else {
+        regs[MII_ANLPAR] = ANAR_8023;
+        regs[MII_ANER]   = 0;
+    }
+    if (aneg && dev->mii_link) {
+        regs[MII_BMSR] |= BMSR_ANEGCOMPLETE;
+        regs[QS_PHYCTL] |= QS_PHYCTL_ANEG;
+    } else
+        regs[MII_BMSR] &= ~BMSR_ANEGCOMPLETE;
+    if (aneg) {
+        if ((mode == QS_MODE_10FULL) || (mode == QS_MODE_10HALF))
+            regs[MII_BMCR] &= ~BMCR_SPEED100;
+        else
+            regs[MII_BMCR] |= BMCR_SPEED100;
+    }
+    epic100_mii_sources(dev);
+}
+
+static void
+epic100_mii_reset(epic100_t *dev)
+{
+    memset(dev->mii_regs, 0xFF, sizeof(dev->mii_regs));
+    dev->mii_regs[MII_BMCR]    = BMCR_ANENABLE | BMCR_SPEED100;
+    dev->mii_regs[MII_BMSR]    = BMSR_EXTENDED | BMSR_LSTATUS | BMSR_ANEGCAPABLE |
+                                  BMSR_10HALF | BMSR_10FULL |
+                                  BMSR_100HALF | BMSR_100FULL;
+    dev->mii_regs[MII_PHYSID1] = 0x0181; /* QS6612, revision 1 */
+    dev->mii_regs[MII_PHYSID2] = 0x4401;
+    dev->mii_regs[MII_ANAR]    = ANAR_ALL | ANAR_8023;
+    dev->mii_regs[MII_ANER]    = 0;
+    dev->mii_regs[QS_16]       = 0x0040;
+    dev->mii_regs[QS_MODE]     = 0x0018; /* bits 3 to 7 have the PHY's address */
+    dev->mii_regs[QS_FACTORY]  = 0x003E;
+    dev->mii_regs[QS_INTMASK]  = 0x0000;
+    dev->mii_regs[QS_PHYCTL]   = QS_PHYCTL_RESET;
+    dev->mii_sources = 0;
+    dev->mii_events  = 0;
+    epic100_mii_update(dev);
+}
+
+static uint16_t
+epic100_mii_read(epic100_t *dev, int reg)
+{
+    uint16_t ret = dev->mii_regs[reg];
+
+    if (reg == QS_INTSRC) {
+        ret = epic100_mii_sources(dev);
+        dev->mii_events = 0;
+    } else if ((reg == MII_BMSR) && dev->mii_link)
+        dev->mii_regs[MII_BMSR] |= BMSR_LSTATUS;
+    else if (reg == MII_ANER)
+        dev->mii_regs[MII_ANER] &= ~ANER_PAGE;
+    epic100_mii_sources(dev);
+
+    return ret;
+}
+
+static void
+epic100_mii_write(epic100_t *dev, int reg, uint16_t val)
+{
+    uint16_t mask; /* the bits that can be written */
+
+    switch (reg) {
+        case MII_BMCR:
+            /* A reset and a negotiation are over at once. */
+            if (val & BMCR_RESET) {
+                epic100_mii_reset(dev);
+                return;
+            }
+            if (val & BMCR_ANRESTART) {
+                dev->mii_regs[MII_ANER] = 0;
+                dev->mii_sources &= QS_INT_LINK_DOWN;
+            }
+            mask = 0x7DFF;
+            break;
+        case MII_PHYSID1:
+        case MII_PHYSID2:
+        case QS_FACTORY: /* SMC's DOS drivers write 003Ch */
+            mask = 0xFFFF;
+            break;
+        case MII_ANAR:
+            mask = 0x21FF;
+            break;
+        case QS_MODE:
+            mask = 0x1907;
+            break;
+        case QS_INTMASK:
+            mask = 0x807F;
+            break;
+        case QS_PHYCTL:
+            mask = 0xAF63;
+            break;
+        default:
+            return;
+    }
+    dev->mii_regs[reg] = (dev->mii_regs[reg] & ~mask) | (val & mask);
+    if ((reg == MII_BMCR) || (reg == QS_PHYCTL))
+        epic100_mii_update(dev);
+}
+
+static int
+epic100_set_link_state(void *priv, uint32_t link_state)
+{
+    epic100_t *dev = (epic100_t *) priv;
+
+    dev->net_link_up = !(link_state & NET_LINK_DOWN);
+    epic100_mii_update(dev);
+    epic100_update_irq(dev);
+
+    return 0;
 }
 
 static void
@@ -423,22 +821,22 @@ epic100_mii_access(epic100_t *dev)
 {
     int phy_id = (dev->miictrl >> 9) & 0x1F;
     int reg    = (dev->miictrl >> 4) & 0x1F;
-    int op     = dev->miictrl & 0x03;
+    int op     = dev->miictrl & (MII_READOP | MII_WRITEOP);
 
-    if (phy_id != 3) {
-        /* Only PHY ID 3 is connected (common for EPIC/100) */
-        dev->miictrl &= ~(MII_READOP | MII_WRITEOP);
-        return;
-    }
+    dev->miictrl &= ~(MII_READOP | MII_WRITEOP | MII_RESPONDER);
+
+    /* Only PHY ID 3 is connected (common for EPIC/100), and not while it is
+       in reset or without the serial management interface. With no answer, a
+       read finds the data line pulled up. */
+    bool there = (phy_id == 3) && !(dev->genctl & GENCTL_RESET_PHY) && (dev->miicfg & MIICFG_SERIAL_MGMT);
 
     if (op & MII_READOP) {
-        dev->miidata = dev->mii_regs[reg];
-        dev->miictrl &= ~MII_READOP;
-    } else if (op & MII_WRITEOP) {
-        if (reg != MII_BMSR) /* BMSR is read-only */
-            dev->mii_regs[reg] = dev->miidata;
-        dev->miictrl &= ~MII_WRITEOP;
-    }
+        dev->miidata = there ? epic100_mii_read(dev, reg) : 0xFFFF;
+        if (there)
+            dev->miictrl |= MII_RESPONDER;
+    } else if ((op & MII_WRITEOP) && there)
+        epic100_mii_write(dev, reg, dev->miidata);
+    epic100_update_irq(dev);
 }
 
 /* --- Multicast hash --- */
@@ -586,6 +984,15 @@ epic100_loops_back(const epic100_t *dev)
     return (mode == TXCON_LOOP_INTERNAL) || (mode == TXCON_LOOP_EXTERNAL);
 }
 
+/* The PHY can send everything back as well. The chip only receives while it
+   sends in full duplex mode. */
+static bool
+epic100_mii_loops_back(const epic100_t *dev)
+{
+    return ((dev->mii_regs[MII_BMCR] & (BMCR_LOOPBACK | BMCR_POWERDOWN | BMCR_ISOLATE)) == BMCR_LOOPBACK) &&
+           !(dev->mii_regs[QS_PHYCTL] & QS_PHYCTL_ISOLATE);
+}
+
 static void
 epic100_tx_process(epic100_t *dev)
 {
@@ -617,10 +1024,10 @@ epic100_tx_process(epic100_t *dev)
 
         while (1) {
             descs++;
-            dev->ptcdar = desc[3];
+            dev->ptcdar = desc[3] & ~3;
 
             if (desc[2] & DESC_FRAGLIST) {
-                copied = epic100_tx_fraglist(dev, desc[1], desc[2], buf, len);
+                copied = epic100_tx_fraglist(dev, desc[1] & ~3, desc[2], buf, len);
                 break;
             } else {
                 uint32_t chunk = desc[2] & 0xFFFF;
@@ -656,7 +1063,10 @@ epic100_tx_process(epic100_t *dev)
         if ((len > EPIC_CRC_SIZE) && (len <= sizeof(buf))) {
             if (epic100_loops_back(dev))
                 epic100_loopback(dev, buf, len);
-            else
+            else if (epic100_mii_loops_back(dev)) {
+                if ((dev->txcon & TXCON_MODE) == TXCON_FULL_DUPLEX)
+                    epic100_loopback(dev, buf, len);
+            } else if (dev->mii_link)
                 network_tx(dev->nic, buf, len - EPIC_CRC_SIZE);
         }
 
@@ -796,10 +1206,10 @@ epic100_rx_copy(epic100_t *dev, const uint8_t *buf, uint32_t status)
             epic100_update_irq(dev);
             return 0;
         }
-        next = desc[3];
+        next = desc[3] & ~3;
 
         if (desc[2] & DESC_FRAGLIST) {
-            copied = epic100_rx_fraglist(dev, desc[1], desc[2], buf, len);
+            copied = epic100_rx_fraglist(dev, desc[1] & ~3, desc[2], buf, len);
             if (copied < len)
                 status |= RXST_FRAGLIST_ERR;
             break;
@@ -929,7 +1339,7 @@ epic100_receive(void *priv, uint8_t *buf, int size)
         return 1;
 
     /* The receiver is not connected to the network then. */
-    if (epic100_loops_back(dev))
+    if (epic100_loops_back(dev) || epic100_mii_loops_back(dev) || !dev->mii_link)
         return 1;
 
     if (dev->rxcon & RXCON_MONITOR) {
@@ -975,7 +1385,14 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
             ret = dev->genctl;
             break;
         case REG_NVCTL:
+            /* The GPIO bits have the levels of the pins. */
             ret = dev->nvctl;
+            if (!(ret & NVCTL_GPIO1_OUT))
+                ret |= NVCTL_GPIO1;
+            if (epic100_gpio2_low(dev))
+                ret &= ~NVCTL_GPIO2;
+            else
+                ret |= NVCTL_GPIO2;
             break;
         case REG_EECTL:
             ret = dev->eectl & (EE_ENABLE | EE_CS | EE_CLK | EE_DATA_WRITE);
@@ -987,9 +1404,6 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
             break;
         case REG_PCIBRSTCNT:
             ret = dev->pci_burst_cnt;
-            break;
-        case REG_TEST1:
-            ret = dev->test1;
             break;
         /* A read of these clears them. The network here has no frames with
            the errors that the first two count. */
@@ -1007,6 +1421,7 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
             break;
         case REG_MIICTRL:
             ret = dev->miictrl;
+            dev->miictrl &= ~MII_RESPONDER;
             break;
         case REG_MIIDATA:
             ret = dev->miidata;
@@ -1026,6 +1441,9 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
         case REG_LAN2:
             ret = dev->lan[2];
             break;
+        case REG_IDCHK:
+            ret = dev->idchk;
+            break;
         case REG_MC0:
             ret = dev->mc[0];
             break;
@@ -1042,7 +1460,7 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
             ret = dev->rxcon;
             break;
         case REG_TXCON:
-            ret = dev->txcon;
+            ret = dev->txcon | TXCON_UNKNOWN;
             break;
         case REG_TXSTAT:
             ret = dev->txstat;
@@ -1074,8 +1492,9 @@ epic100_reg_read(epic100_t *dev, uint32_t addr)
 
 /* --- Register write --- */
 
-/* What both resets do. This keeps the PCI registers, NVCTL and the station
-   address, and the multicast table, which is unknown after either. */
+/* What both resets do. This keeps the PCI registers, NVCTL, the station
+   address, the board ID and checksum, and the multicast table, which is
+   unknown after either. */
 static void
 epic100_reset_regs(epic100_t *dev)
 {
@@ -1093,10 +1512,9 @@ epic100_reset_regs(epic100_t *dev)
     dev->prcdar        = 0;
     dev->ptcdar        = 0;
     dev->txthresh      = 0;
-    dev->test1         = 0;
     dev->miictrl       = 0;
     dev->miidata       = 0;
-    dev->miicfg        = MIICFG_RESET;
+    dev->miicfg        = MIICFG_RESET | MIICFG_694_LINK;
     dev->ipg           = IPG_RESET;
     dev->txtest        = 0;
     dev->eectl         = 0;
@@ -1115,6 +1533,8 @@ epic100_reset_regs(epic100_t *dev)
 static void
 epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
 {
+    uint32_t phy_reset;
+
     if (dev->in_dma)
         return;
 
@@ -1161,17 +1581,26 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             break;
 
         case REG_GENCTL:
+            /* The PHY is in reset for as long as its bit is on, and starts
+               anew once it is off. A soft reset takes it off as well. */
+            phy_reset   = (dev->genctl ^ val) & GENCTL_RESET_PHY;
+            dev->genctl = val;
+            if (phy_reset)
+                epic100_mii_reset(dev);
             if (val & GENCTL_SOFT_RESET) {
                 /* Whatever else is written is lost. */
                 epic100_reset_regs(dev);
+                if (val & GENCTL_RESET_PHY)
+                    epic100_mii_reset(dev);
                 return;
             }
-            dev->genctl = val;
             epic100_update_irq(dev);
             break;
 
         case REG_NVCTL:
-            dev->nvctl = val;
+            /* Only the EEPROM sets the lowest two bits. */
+            dev->nvctl = (val & ~NVCTL_EEPROM_ONLY) | (dev->nvctl & NVCTL_EEPROM_ONLY);
+            epic100_update_irq(dev);
             break;
 
         case REG_EECTL:
@@ -1182,10 +1611,6 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
 
         case REG_PCIBRSTCNT:
             dev->pci_burst_cnt = val;
-            break;
-
-        case REG_TEST1:
-            dev->test1 = val;
             break;
 
         case REG_CRCCNT:
@@ -1208,7 +1633,7 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             break;
 
         case REG_MIICFG:
-            dev->miicfg = val;
+            dev->miicfg = (val & ~MIICFG_PHY_PRESENT) | MIICFG_694_LINK;
             break;
 
         case REG_IPG:
@@ -1223,6 +1648,10 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             break;
         case REG_LAN2:
             dev->lan[2] = val & 0xFFFF;
+            break;
+
+        case REG_IDCHK:
+            dev->idchk = val & 0xFFFF;
             break;
 
         case REG_MC0:
@@ -1255,7 +1684,7 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             break;
 
         case REG_PRCDAR:
-            dev->prcdar = val;
+            dev->prcdar = val & ~3;
             break;
 
         case REG_RXSTAT:
@@ -1267,7 +1696,7 @@ epic100_reg_write(epic100_t *dev, uint32_t addr, uint32_t val)
             break;
 
         case REG_PTCDAR:
-            dev->ptcdar   = val;
+            dev->ptcdar   = val & ~3;
             dev->tx_first = 0;
             break;
 
@@ -1427,34 +1856,35 @@ epic100_pci_read(UNUSED(int func), int addr, UNUSED(int len), void *priv)
         case 0x03: ret = EPIC_DEVICE_ID >> 8; break;
         case 0x04: ret = dev->pci_conf[0x04]; break;
         case 0x05: ret = dev->pci_conf[0x05]; break;
-        case 0x06: ret = 0x80; break; /* Status: DEVSEL medium */
-        case 0x07: ret = 0x02; break;
+        case 0x06: ret = 0x80; break; /* Status: fast back-to-back, fast DEVSEL */
+        case 0x07: ret = 0x00; break;
         case 0x08: ret = 0x06; break; /* Revision ID */
         case 0x09: ret = 0x00; break; /* Prog IF */
         case 0x0A: ret = 0x00; break; /* Subclass: Ethernet */
         case 0x0B: ret = 0x02; break; /* Class: Network */
         case 0x0C: ret = 0x00; break; /* Cache line size */
-        case 0x0D: ret = 0x20; break; /* Latency timer */
+        case 0x0D: ret = dev->pci_conf[0x0D]; break; /* Latency timer */
         case 0x0E: ret = 0x00; break; /* Header type */
         /* BAR0: I/O space (256 bytes) */
         case 0x10: ret = (dev->pci_bar[0].addr_regs[0] & 0x00) | 0x01; break;
         case 0x11: ret = dev->pci_bar[0].addr_regs[1]; break;
         case 0x12: ret = dev->pci_bar[0].addr_regs[2]; break;
         case 0x13: ret = dev->pci_bar[0].addr_regs[3]; break;
-        /* BAR1: Memory space (256 bytes) */
+        /* BAR1: Memory space (4 KB) */
         case 0x14: ret = dev->pci_bar[1].addr_regs[0] & 0x00; break;
         case 0x15: ret = dev->pci_bar[1].addr_regs[1]; break;
         case 0x16: ret = dev->pci_bar[1].addr_regs[2]; break;
         case 0x17: ret = dev->pci_bar[1].addr_regs[3]; break;
-        /* Subsystem vendor/device */
-        case 0x2C: ret = EPIC_VENDOR_ID & 0xFF; break;
-        case 0x2D: ret = EPIC_VENDOR_ID >> 8; break;
-        case 0x2E: ret = 0x11; break; /* Subsystem device: 0xA011 (SMC9432TX EtherPower II) */
-        case 0x2F: ret = 0xA0; break;
+        /* Subsystem vendor/device, from the EEPROM */
+        case 0x2C: ret = dev->ee_words[6] & 0xFF; break;
+        case 0x2D: ret = dev->ee_words[6] >> 8; break;
+        case 0x2E: ret = dev->ee_words[7] & 0xFF; break;
+        case 0x2F: ret = dev->ee_words[7] >> 8; break;
         case 0x3C: ret = dev->pci_conf[0x3C]; break;
         case 0x3D: ret = PCI_INTA; break;
-        case 0x3E: ret = 0x0A; break; /* Min grant */
-        case 0x3F: ret = 0x0A; break; /* Max latency */
+        /* Min grant and max latency, from the EEPROM */
+        case 0x3E: ret = dev->ee_words[5] & 0xFF; break;
+        case 0x3F: ret = dev->ee_words[5] >> 8; break;
         default:
             if (addr < 256)
                 ret = dev->pci_conf[addr];
@@ -1486,7 +1916,7 @@ epic100_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, void
             /* Remap MMIO */
             mem_mapping_disable(&dev->mmio_mapping);
             if ((dev->mmio_base != 0) && (val & PCI_COMMAND_MEM))
-                mem_mapping_set_addr(&dev->mmio_mapping, dev->mmio_base, EPIC_IO_SIZE);
+                mem_mapping_set_addr(&dev->mmio_mapping, dev->mmio_base, EPIC_MEM_SIZE);
             /* Go on with what waited for the bus. */
             if (!master && epic100_bus_master(dev)) {
                 epic100_rx_process(dev);
@@ -1525,14 +1955,14 @@ epic100_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, void
         case 0x17:
             mem_mapping_disable(&dev->mmio_mapping);
             dev->pci_bar[1].addr_regs[addr & 3] = val;
-            dev->pci_bar[1].addr &= 0xFFFFFF00;
+            dev->pci_bar[1].addr &= ~(EPIC_MEM_SIZE - 1);
             dev->mmio_base = dev->pci_bar[1].addr;
             if ((dev->pci_conf[0x04] & PCI_COMMAND_MEM) && (dev->mmio_base != 0))
-                mem_mapping_set_addr(&dev->mmio_mapping, dev->mmio_base, EPIC_IO_SIZE);
+                mem_mapping_set_addr(&dev->mmio_mapping, dev->mmio_base, EPIC_MEM_SIZE);
             break;
 
         case 0x0D:
-            dev->pci_conf[0x0D] = val;
+            dev->pci_conf[0x0D] = val & 0xF8;
             break;
 
         case 0x3C:
@@ -1552,15 +1982,19 @@ epic100_reset(void *priv)
     epic100_t *dev = (epic100_t *) priv;
 
     epic100_reset_regs(dev);
-    dev->nvctl = 0;
+    epic100_mii_reset(dev);
 
     /* Only this reset reads the EEPROM. */
     for (int i = 0; i < 3; i++)
         dev->lan[i] = dev->ee_words[i];
+    dev->idchk = dev->ee_words[3];
+    dev->nvctl = dev->ee_words[4];
+    epic100_update_irq(dev);
 
     /* The card is off until the host turns it on. */
     epic100_pci_write(0, 0x04, 1, 0x00, dev);
     epic100_pci_write(0, 0x05, 1, 0x00, dev);
+    dev->pci_conf[0x0D] = 0x00;
 
     if (dev->nic)
         dev->nic->byte_period = NET_PERIOD_100M;
@@ -1601,7 +2035,7 @@ epic100_init(const device_t *info)
     }
 
     /* Initialize simple 93C46 EEPROM with full card data */
-    memset(dev->ee_words, 0xFF, sizeof(dev->ee_words));
+    memcpy(dev->ee_words, epic100_eeprom, sizeof(dev->ee_words));
     /* Words 0-2: MAC address */
     dev->ee_words[0] = mac_bytes_raw[0] | (mac_bytes_raw[1] << 8);
     dev->ee_words[1] = mac_bytes_raw[2] | (mac_bytes_raw[3] << 8);
@@ -1610,23 +2044,11 @@ epic100_init(const device_t *info)
     {
         uint8_t sum = 0;
         for (int i = 0; i < 6; i++) sum += mac_bytes_raw[i];
-        sum += 0x06; /* board revision */
-        dev->ee_words[3] = 0x06 | ((uint16_t)(-(int8_t)sum) << 8);
+        dev->ee_words[3] = (uint16_t)(-(int8_t)sum) << 8; /* the ID is 00h */
     }
-    /* Word 4: NVCTL config (memory map enabled) */
-    dev->ee_words[4] = 0x0001;
-    /* Word 5: PCI Min Grant (low) / Max Latency (high) */
-    dev->ee_words[5] = 0x0A0A;
-    /* Word 6: Subsystem Vendor ID */
-    dev->ee_words[6] = EPIC_VENDOR_ID;
-    /* Word 7: Subsystem Device ID (SMC9432TX) */
-    dev->ee_words[7] = 0xA011;
-
-    /* Initialize MII PHY */
-    epic100_mii_init(dev);
 
     /* Set up MMIO mapping */
-    mem_mapping_add(&dev->mmio_mapping, 0, EPIC_IO_SIZE,
+    mem_mapping_add(&dev->mmio_mapping, 0, EPIC_MEM_SIZE,
                     epic100_mmio_readb, epic100_mmio_readw, epic100_mmio_readl,
                     epic100_mmio_writeb, epic100_mmio_writew, epic100_mmio_writel,
                     NULL, MEM_MAPPING_EXTERNAL, dev);
@@ -1636,8 +2058,9 @@ epic100_init(const device_t *info)
     dev->pci_bar[0].addr_regs[0] = 0x01; /* I/O space */
     dev->pci_bar[1].addr_regs[0] = 0x00; /* Memory space */
 
-    /* Register with network subsystem */
-    dev->nic = network_attach(dev, mac_bytes_raw, epic100_receive, NULL);
+    /* Register with network subsystem, which tells soon if there is no link. */
+    dev->net_link_up = true;
+    dev->nic = network_attach(dev, mac_bytes_raw, epic100_receive, epic100_set_link_state);
 
     /* Register PCI device */
     pci_add_card(PCI_ADD_NORMAL, epic100_pci_read, epic100_pci_write, dev, &dev->pci_slot);
